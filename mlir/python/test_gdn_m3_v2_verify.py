@@ -620,7 +620,6 @@ def _patch_passthrough(out_dir):
         ("q_conv", ("cb_q", "cb_q_c")),
         ("k_conv", ("cb_k", "cb_k_c")),
         ("v_conv", ("cb_v", "cb_v_c")),
-        ("rms_norm_gated", ("cb_o", "cb_o_norm")),
         ("o_proj", ("cb_o_norm", "cb_gdn_out")),
     ):
         _patch_body(
@@ -694,16 +693,32 @@ _RMS_NORM_GATED_INCLUDES = (
 # normalisation layering comes once the CB reuse + reduce flow is
 # debugged (BUG-15); silu alone proves the gate-side SFPU path works.
 def _rms_norm_gated_body():
-    return f"""        tile_regs_acquire();
+    # Phase 3b sub-step: silu(z) composed as z * sigmoid(z) (silu_tile
+    # is behaving as a NOP on its own — tracked separately). Full RMS
+    # path is layered in next.
+    return f"""        pack_reconfig_data_format(cb_silu_z);
+        tile_regs_acquire();
         reconfig_data_format_srca(cb_z);
         copy_init(cb_z);
         copy_tile(cb_z, 0, 0);
-        silu_tile_init();
-        silu_tile(0);
+        sigmoid_tile_init();
+        sigmoid_tile(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_silu_z);
+        tile_regs_release();
+        cb_push_back(cb_silu_z, 1);
+        cb_wait_front(cb_silu_z, 1);
+
+        pack_reconfig_data_format(cb_o_norm);
+        tile_regs_acquire();
+        mul_init(cb_z, cb_silu_z);
+        mul_tiles(cb_z, cb_silu_z, 0, 0, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_o_norm);
         tile_regs_release();
+        cb_pop_front(cb_silu_z, 1);
 """
 
 
@@ -937,18 +952,17 @@ def _run(ttnn_mod, torch, device, out_dir):
     print(f"[verify] out shape={tuple(got.shape)} "
           f"got[0,:4]={got[0,:4].float().tolist()}")
 
-    # Phase-3a expectation: l2norm_q real, everything else passthrough.
-    # ref = l2norm(x) * (1/sqrt(HEAD_K)).
+    # Phase-3b sub-step: rms_norm_gated body outputs silu(z); upstream
+    # l2norm result is discarded. ref = silu(x).
     xf = x_cpu.float()
-    ref = xf * torch.rsqrt((xf * xf).sum(-1, keepdim=True) + 1e-6)
-    ref = ref * (HEAD_K ** -0.5)
+    ref = xf * torch.sigmoid(xf)
     got_f = got.float()
     print(f"[verify] ref[0,:4]={ref[0,:4].tolist()}")
     max_abs = (got_f[0] - ref[0]).abs().max().item()
     g = got_f[0]
     r = ref[0]
     pcc = (g @ r / (g.norm() * r.norm() + 1e-12)).item()
-    print(f"[verify] l2norm_q path: max_abs={max_abs:.3e} pcc={pcc:.6f}")
+    print(f"[verify] silu(z) path: max_abs={max_abs:.3e} pcc={pcc:.6f}")
 
 
 def main():
@@ -963,9 +977,9 @@ def main():
           flush=True)
     _patch_passthrough(out_dir)
     _patch_l2norm(out_dir)
-    # rms_norm_gated SFPU body (silu + rms) still being debugged; leave
-    # the passthrough stub in place so the l2norm_q verify stays green.
-    print("[gen] patched passthrough + l2norm bodies", flush=True)
+    _patch_rms_norm_gated(out_dir)
+    print("[gen] patched passthrough + l2norm + rms_norm_gated(debug) bodies",
+          flush=True)
 
     device = ttnn.open_device(device_id=0)
     try:
