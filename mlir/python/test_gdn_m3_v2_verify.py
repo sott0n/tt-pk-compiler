@@ -693,10 +693,10 @@ _RMS_NORM_GATED_INCLUDES = (
 # normalisation layering comes once the CB reuse + reduce flow is
 # debugged (BUG-15); silu alone proves the gate-side SFPU path works.
 def _rms_norm_gated_body():
-    # Phase 3b sub-step: silu(z) composed as z * sigmoid(z) (silu_tile
-    # is behaving as a NOP on its own — tracked separately). Full RMS
-    # path is layered in next.
-    return f"""        pack_reconfig_data_format(cb_silu_z);
+    # Full gated RMSNorm (w_rms baked to 1.0):
+    #   silu_z = z * sigmoid(z)   (silu_tile is NOP, compose manually)
+    #   o_norm = o * rsqrt(mean(o^2) + eps) * silu_z
+    return f"""        pack_reconfig_data_format(cb_sq);
         tile_regs_acquire();
         reconfig_data_format_srca(cb_z);
         copy_init(cb_z);
@@ -705,19 +705,68 @@ def _rms_norm_gated_body():
         sigmoid_tile(0);
         tile_regs_commit();
         tile_regs_wait();
+        pack_tile(0, cb_sq);
+        tile_regs_release();
+        cb_push_back(cb_sq, 1);
+        cb_wait_front(cb_sq, 1);
+
+        pack_reconfig_data_format(cb_silu_z);
+        tile_regs_acquire();
+        mul_init(cb_z, cb_sq);
+        mul_tiles(cb_z, cb_sq, 0, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
         pack_tile(0, cb_silu_z);
         tile_regs_release();
+        cb_pop_front(cb_sq, 1);
         cb_push_back(cb_silu_z, 1);
+
+        pack_reconfig_data_format(cb_sq);
+        tile_regs_acquire();
+        mul_init(cb_o, cb_o);
+        mul_tiles(cb_o, cb_o, 0, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_sq);
+        tile_regs_release();
+        cb_push_back(cb_sq, 1);
+        cb_wait_front(cb_sq, 1);
+
+        pack_reconfig_data_format(cb_rinv);
+        tile_regs_acquire();
+        reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(
+            cb_sq, cb_scaler, cb_rinv);
+        reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(
+            cb_sq, cb_scaler, 0, 0, 0);
+        reduce_uninit();
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, {_INV_HV_BITS}u);
+        add_unary_tile(0, {_EPS_BITS}u);
+        rsqrt_tile_init();
+        rsqrt_tile(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_rinv);
+        tile_regs_release();
+        cb_pop_front(cb_sq, 1);
+        cb_push_back(cb_rinv, 1);
+        cb_wait_front(cb_rinv, 1);
         cb_wait_front(cb_silu_z, 1);
 
         pack_reconfig_data_format(cb_o_norm);
         tile_regs_acquire();
-        mul_init(cb_z, cb_silu_z);
-        mul_tiles(cb_z, cb_silu_z, 0, 0, 0);
+        mul_bcast_cols_init(cb_o, cb_rinv);
+        mul_tiles_bcast<BroadcastType::COL>(cb_o, cb_rinv, 0, 0, 0);
+        reconfig_data_format_srca(cb_silu_z);
+        copy_init(cb_silu_z);
+        copy_tile(cb_silu_z, 0, 1);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 1, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_o_norm);
         tile_regs_release();
+        cb_pop_front(cb_rinv, 1);
         cb_pop_front(cb_silu_z, 1);
 """
 
@@ -952,17 +1001,21 @@ def _run(ttnn_mod, torch, device, out_dir):
     print(f"[verify] out shape={tuple(got.shape)} "
           f"got[0,:4]={got[0,:4].float().tolist()}")
 
-    # Phase-3b sub-step: rms_norm_gated body outputs silu(z); upstream
-    # l2norm result is discarded. ref = silu(x).
+    # Phase-3b: full gated RMSNorm, w_rms baked at 1.0.
+    # o = l2norm(x) * 1/sqrt(HEAD_K); o_norm = o * rsqrt(mean(o^2)+eps) * silu(x).
     xf = x_cpu.float()
-    ref = xf * torch.sigmoid(xf)
+    l2 = xf * torch.rsqrt((xf * xf).sum(-1, keepdim=True) + 1e-6)
+    o = l2 * (HEAD_K ** -0.5)
+    inv_rms = torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + 1e-6)
+    silu_z = xf * torch.sigmoid(xf)
+    ref = o * inv_rms * silu_z
     got_f = got.float()
     print(f"[verify] ref[0,:4]={ref[0,:4].tolist()}")
     max_abs = (got_f[0] - ref[0]).abs().max().item()
     g = got_f[0]
     r = ref[0]
     pcc = (g @ r / (g.norm() * r.norm() + 1e-12)).item()
-    print(f"[verify] silu(z) path: max_abs={max_abs:.3e} pcc={pcc:.6f}")
+    print(f"[verify] rms_norm_gated path: max_abs={max_abs:.3e} pcc={pcc:.6f}")
 
 
 def main():
