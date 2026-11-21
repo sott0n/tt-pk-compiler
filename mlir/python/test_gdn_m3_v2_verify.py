@@ -521,7 +521,7 @@ _Q_SCALE_BITS = _bf32_bits(HEAD_K ** -0.5)
 
 def _l2norm_body(cb_in, cb_out, post_bits):
     return f"""        tile_regs_acquire();
-        mul_tiles_init(cb_in, cb_in);
+        mul_init(cb_in, cb_in);
         mul_tiles(cb_in, cb_in, 0, 0, 0);
         tile_regs_commit();
         tile_regs_wait();
