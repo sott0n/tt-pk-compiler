@@ -61,6 +61,12 @@ BI_O = 12
 BI_O_NORM = 13
 BI_GDN_OUT = 14
 
+# Scratch CBs the compiler does not declare; they live only on the
+# compute kernels that need them (SFPU reductions).
+BI_SCALER = 15
+BI_SQ = 16
+BI_RINV = 17
+
 
 # Semaphore ids are local to the owner core (tt-metal caps NUM_SEMAPHORES
 # at 16 per core). Each constant below is the id on its owner's core,
@@ -146,10 +152,16 @@ NODE_CBS = {
     "l2norm_q": [
         (BI_Q_C, 2, "q_c"),
         (BI_Q_N, 2, "q_n"),
+        (BI_SCALER, 1, "scaler"),
+        (BI_SQ, 2, "sq"),
+        (BI_RINV, 2, "rinv"),
     ],
     "l2norm_k": [
         (BI_K_C, 2, "k_c"),
         (BI_K_N, 2, "k_n"),
+        (BI_SCALER, 1, "scaler"),
+        (BI_SQ, 2, "sq"),
+        (BI_RINV, 2, "rinv"),
     ],
     "delta_rule": [
         (BI_Q_N, 2, "q_n"),
@@ -220,6 +232,19 @@ NODE_OUTPUT_EDGES = {
 }
 
 
+# Extra per-RISC compile-time args beyond the stream ids; the compute
+# kernel's body reads scratch CBs (scaler, sq, rinv) at these positions,
+# and the BRISC gets cb_scaler so its pre-loop can fill it.
+NODE_COMPUTE_EXTRA_CT = {
+    "l2norm_q": [BI_SCALER, BI_SQ, BI_RINV],
+    "l2norm_k": [BI_SCALER, BI_SQ, BI_RINV],
+}
+NODE_BRISC_EXTRA_CT = {
+    "l2norm_q": [BI_SCALER],
+    "l2norm_k": [BI_SCALER],
+}
+
+
 NODE_INPUT_EDGES = {
     "qkvzba_proj": [("x_norm", "x_norm_reader",
                      SEM_X_NORM, SEM_X_NORM_BACK)],
@@ -286,8 +311,11 @@ def _node_coord(name):
 
 
 def _cb_offset(node, buffer_index):
+    # metal auto-allocates local CBs sorted by buffer_index, not in the
+    # order the CBDescriptors were created. Match that to compute NOC
+    # dest addresses correctly.
     off = 0
-    for bi, tiles, _n in NODE_CBS[node]:
+    for bi, tiles, _n in sorted(NODE_CBS[node], key=lambda t: t[0]):
         if bi == buffer_index:
             return off
         off += tiles * TILE_BYTES
@@ -469,6 +497,86 @@ _COPY_INCLUDES = (
     '#include "api/compute/eltwise_unary/eltwise_unary.h"\n'
 )
 
+_L2NORM_INCLUDES = (
+    '#include "api/compute/tile_move_copy.h"\n'
+    '#include "api/compute/eltwise_binary.h"\n'
+    '#include "api/compute/eltwise_binary_sfpu.h"\n'
+    '#include "api/compute/reduce.h"\n'
+    '#include "api/compute/bcast.h"\n'
+    '#include "api/compute/eltwise_unary/binop_with_scalar.h"\n'
+    '#include "api/compute/eltwise_unary/rsqrt.h"\n'
+)
+
+import struct as _struct
+
+
+def _bf32_bits(x):
+    return _struct.unpack("<I", _struct.pack("<f", x))[0]
+
+
+_ONE_BITS = _bf32_bits(1.0)
+_EPS_BITS = _bf32_bits(1e-6)
+_Q_SCALE_BITS = _bf32_bits(HEAD_K ** -0.5)
+
+
+def _l2norm_body(cb_in, cb_out, post_bits):
+    return f"""        tile_regs_acquire();
+        mul_tiles_init(cb_in, cb_in);
+        mul_tiles(cb_in, cb_in, 0, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_sq);
+        tile_regs_release();
+        cb_push_back(cb_sq, 1);
+        cb_wait_front(cb_sq, 1);
+
+        tile_regs_acquire();
+        reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(
+            cb_sq, cb_scaler, cb_rinv);
+        reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(
+            cb_sq, cb_scaler, 0, 0, 0);
+        reduce_uninit();
+        binop_with_scalar_tile_init();
+        add_unary_tile(0, {_EPS_BITS}u);
+        rsqrt_tile_init();
+        rsqrt_tile(0);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, {post_bits}u);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_rinv);
+        tile_regs_release();
+        cb_pop_front(cb_sq, 1);
+        cb_push_back(cb_rinv, 1);
+        cb_wait_front(cb_rinv, 1);
+
+        tile_regs_acquire();
+        mul_bcast_cols_init(cb_in, cb_rinv);
+        mul_tiles_bcast<BroadcastType::COL>(cb_in, cb_rinv, 0, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_out);
+        tile_regs_release();
+        cb_pop_front(cb_rinv, 1);
+""".replace("cb_in", cb_in).replace("cb_out", cb_out)
+
+
+_SCALER_INIT = """    cb_reserve_back(cb_scaler, 1);
+    {
+        uint32_t addr = get_write_ptr(cb_scaler);
+        volatile tt_l1_ptr uint16_t* p =
+            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(addr);
+        for (uint32_t i = 0; i < 1024; ++i) p[i] = 0;
+        // bf16 1.0 in each face's first row so REDUCE_ROW sums rows 0
+        // and 16 of the tile (the live-data rows in this test).
+        for (uint32_t k = 0; k < 4; ++k) {
+            uint32_t base = k << 8;
+            for (uint32_t j = 0; j < 16; ++j) p[base + j] = 0x3F80;
+        }
+    }
+    cb_push_back(cb_scaler, 1);
+"""
+
 
 def _passthrough_body(src_cb, dst_cbs):
     """Copy one input tile to every output CB via dst[0]."""
@@ -502,8 +610,6 @@ def _patch_passthrough(out_dir):
         ("q_conv", ("cb_q", "cb_q_c")),
         ("k_conv", ("cb_k", "cb_k_c")),
         ("v_conv", ("cb_v", "cb_v_c")),
-        ("l2norm_q", ("cb_q_c", "cb_q_n")),
-        ("l2norm_k", ("cb_k_c", "cb_k_n")),
         ("rms_norm_gated", ("cb_o", "cb_o_norm")),
         ("o_proj", ("cb_o_norm", "cb_gdn_out")),
     ):
@@ -513,13 +619,50 @@ def _patch_passthrough(out_dir):
             pre_loop=f"    compute_kernel_hw_startup({in_cb}, {out_cb});\n",
             body=_passthrough_body(in_cb, [out_cb]),
         )
-    # delta_rule: 5 in → 1 out (pass v_c through so the shape makes sense)
+    # delta_rule: pass q_n through so the l2norm result reaches the writer
+    # while the rest of the pipeline is still stubbed.
     _patch_body(
         os.path.join(out_dir, "delta_rule_compute.cpp"),
         extra_includes=_COPY_INCLUDES,
-        pre_loop="    compute_kernel_hw_startup(cb_v_c, cb_o);\n",
-        body=_passthrough_body("cb_v_c", ["cb_o"]),
+        pre_loop="    compute_kernel_hw_startup(cb_q_n, cb_o);\n",
+        body=_passthrough_body("cb_q_n", ["cb_o"]),
     )
+
+
+def _patch_l2norm(out_dir):
+    for node, in_cb, out_cb, post_bits in (
+        ("l2norm_q", "cb_q_c", "cb_q_n", _Q_SCALE_BITS),
+        ("l2norm_k", "cb_k_c", "cb_k_n", _ONE_BITS),
+    ):
+        extra_ct = (
+            "    constexpr uint32_t cb_scaler = get_compile_time_arg_val(3);\n"
+            "    constexpr uint32_t cb_sq = get_compile_time_arg_val(4);\n"
+            "    constexpr uint32_t cb_rinv = get_compile_time_arg_val(5);\n"
+        )
+        pre_loop = (
+            extra_ct
+            + f"    compute_kernel_hw_startup({in_cb}, {out_cb});\n"
+            + f"    cb_wait_front(cb_scaler, 1);\n"
+        )
+        _patch_body(
+            os.path.join(out_dir, f"{node}_compute.cpp"),
+            extra_includes=_L2NORM_INCLUDES,
+            pre_loop=pre_loop,
+            body=_l2norm_body(in_cb, out_cb, post_bits),
+        )
+        _patch_brisc_scaler(os.path.join(out_dir, f"{node}_brisc.cpp"))
+
+
+def _patch_brisc_scaler(path):
+    src = open(path).read()
+    extra = "    constexpr uint32_t cb_scaler = get_compile_time_arg_val(4);\n"
+    src = src.replace(
+        "    for (uint32_t i = 0; i < iters; i++) {\n",
+        extra + "\n" + _SCALER_INIT
+        + "    for (uint32_t i = 0; i < iters; i++) {\n",
+    )
+    with open(path, "w") as f:
+        f.write(src)
 
 
 def _make_core_set(ttnn_mod, node):
@@ -531,10 +674,12 @@ def _make_core_set(ttnn_mod, node):
 
 def _make_cbs(ttnn_mod, L1_BASE):
     cbs = []
-    for node, (bi_list) in NODE_CBS.items():
+    for node, bi_list in NODE_CBS.items():
         crs = _make_core_set(ttnn_mod, node)
         off = 0
-        for bi, tiles, _nm in bi_list:
+        # Create in sorted-by-buffer-index order so our computed offsets
+        # match metal's own allocation layout.
+        for bi, tiles, _nm in sorted(bi_list, key=lambda t: t[0]):
             fmt = ttnn_mod.CBFormatDescriptor(
                 buffer_index=bi, data_format=ttnn_mod.bfloat16,
                 page_size=TILE_BYTES)
@@ -614,6 +759,7 @@ def _make_kernels(ttnn_mod, device, out_dir, L1_BASE,
         ct = [ITERS]
         for sname, src, fwd, back in NODE_INPUT_EDGES[node]:
             ct.extend([_stream_buffer_index(sname), fwd, back])
+        ct.extend(NODE_BRISC_EXTRA_CT.get(node, []))
         rt = ttnn_mod.RuntimeArgs()
         nx, ny = _node_coord(node)
         rt_args = []
@@ -657,6 +803,7 @@ def _make_kernels(ttnn_mod, device, out_dir, L1_BASE,
             ct.append(_stream_buffer_index(sname))
         for sname, _dst, _fwd, _back in NODE_OUTPUT_EDGES[node]:
             ct.append(_stream_buffer_index(sname))
+        ct.extend(NODE_COMPUTE_EXTRA_CT.get(node, []))
         kernels.append(ttnn_mod.KernelDescriptor(
             kernel_source=kpath(f"{node}_compute.cpp"),
             source_type=ttnn_mod.KernelDescriptor.SourceType.FILE_PATH,
@@ -719,8 +866,22 @@ def _run(ttnn_mod, torch, device, out_dir):
     print("[host] synchronize_device returned", flush=True)
 
     got = ttnn_mod.to_torch(out_tt)
+    print(f"[verify] x_cpu[0,:4]={x_cpu[0,:4].float().tolist()}")
     print(f"[verify] out shape={tuple(got.shape)} "
           f"got[0,:4]={got[0,:4].float().tolist()}")
+
+    # Phase-3a expectation: with l2norm_q real and everything else
+    # passthrough, the pipeline forwards l2norm(x_norm) * 1/sqrt(HEAD_K).
+    ref = x_cpu.float()
+    ref = ref * torch.rsqrt((ref * ref).sum(-1, keepdim=True) + 1e-6)
+    ref = ref * (HEAD_K ** -0.5)
+    got_f = got.float()
+    print(f"[verify] ref[0,:4]={ref[0,:4].tolist()}")
+    max_abs = (got_f[0] - ref[0]).abs().max().item()
+    g = got_f[0]
+    r = ref[0]
+    pcc = (g @ r / (g.norm() * r.norm() + 1e-12)).item()
+    print(f"[verify] l2norm_q path: max_abs={max_abs:.3e} pcc={pcc:.6f}")
 
 
 def main():
@@ -734,7 +895,8 @@ def main():
     print(f"[gen] strategy + {len(result.cpp_paths)} cpp at {out_dir}",
           flush=True)
     _patch_passthrough(out_dir)
-    print("[gen] patched passthrough bodies", flush=True)
+    _patch_l2norm(out_dir)
+    print("[gen] patched passthrough + l2norm bodies", flush=True)
 
     device = ttnn.open_device(device_id=0)
     try:
