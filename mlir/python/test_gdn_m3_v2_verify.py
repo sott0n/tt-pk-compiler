@@ -67,6 +67,7 @@ BI_SCALER = 15
 BI_SQ = 16
 BI_RINV = 17
 BI_SILU_Z = 18
+BI_W_O = 19
 
 
 # Semaphore ids are local to the owner core (tt-metal caps NUM_SEMAPHORES
@@ -184,6 +185,7 @@ NODE_CBS = {
     "o_proj": [
         (BI_O_NORM, 2, "o_norm"),
         (BI_GDN_OUT, 2, "gdn_out"),
+        (BI_W_O, 1, "w_o"),
     ],
     "gdn_writer": [
         (BI_GDN_OUT, 2, "gdn_out"),
@@ -244,11 +246,13 @@ NODE_COMPUTE_EXTRA_CT = {
     "l2norm_q": [BI_SCALER, BI_SQ, BI_RINV],
     "l2norm_k": [BI_SCALER, BI_SQ, BI_RINV],
     "rms_norm_gated": [BI_SCALER, BI_SQ, BI_RINV, BI_SILU_Z],
+    "o_proj": [BI_W_O],
 }
 NODE_BRISC_EXTRA_CT = {
     "l2norm_q": [BI_SCALER],
     "l2norm_k": [BI_SCALER],
     "rms_norm_gated": [BI_SCALER],
+    "o_proj": [BI_W_O],
 }
 
 
@@ -677,6 +681,71 @@ def _patch_brisc_scaler(path, ct_index=4):
         f.write(src)
 
 
+_W_O_CONST_INIT = """    cb_reserve_back(cb_w_o, 1);
+    {
+        uint32_t addr = get_write_ptr(cb_w_o);
+        volatile tt_l1_ptr uint16_t* p =
+            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(addr);
+        // Fill the full 32x32 bf16 tile with 1.0 for a first-light
+        // all-ones projection weight.
+        for (uint32_t i = 0; i < 1024; ++i) p[i] = 0x3F80;
+    }
+    cb_push_back(cb_w_o, 1);
+"""
+
+
+def _patch_brisc_const_weight(path, ct_index):
+    src = open(path).read()
+    extra = (
+        f"    constexpr uint32_t cb_w_o = "
+        f"get_compile_time_arg_val({ct_index});\n"
+    )
+    src = src.replace(
+        "    for (uint32_t i = 0; i < iters; i++) {\n",
+        extra + "\n" + _W_O_CONST_INIT
+        + "    for (uint32_t i = 0; i < iters; i++) {\n",
+    )
+    with open(path, "w") as f:
+        f.write(src)
+
+
+_O_PROJ_INCLUDES = (
+    '#include "api/compute/matmul.h"\n'
+    '#include "api/compute/eltwise_unary/eltwise_unary.h"\n'
+)
+
+
+def _patch_o_proj(out_dir):
+    extra_ct = (
+        "    constexpr uint32_t cb_w_o = get_compile_time_arg_val(3);\n"
+    )
+    pre_loop = (
+        extra_ct
+        + "    compute_kernel_hw_startup<ckernel::SrcOrder::Reverse>("
+        "cb_o_norm, cb_w_o, cb_gdn_out);\n"
+        + "    cb_wait_front(cb_w_o, 1);\n"
+    )
+    body = """        pack_reconfig_data_format(cb_gdn_out);
+        tile_regs_acquire();
+        matmul_init(cb_w_o, cb_o_norm, 0);
+        matmul_tiles(cb_w_o, cb_o_norm, 0, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_gdn_out);
+        tile_regs_release();
+"""
+    _patch_body(
+        os.path.join(out_dir, "o_proj_compute.cpp"),
+        extra_includes=_O_PROJ_INCLUDES,
+        pre_loop=pre_loop,
+        body=body,
+    )
+    # o_proj BRISC CT so far: [iters, BI_O_NORM, SEM_O_NORM,
+    # SEM_O_NORM_BACK]; cb_w_o lands at index 4.
+    _patch_brisc_const_weight(
+        os.path.join(out_dir, "o_proj_brisc.cpp"), ct_index=4)
+
+
 _RMS_NORM_GATED_INCLUDES = (
     '#include "api/compute/compute_kernel_api.h"\n'
     '#include "api/compute/tile_move_copy.h"\n'
@@ -1001,8 +1070,8 @@ def _run(ttnn_mod, torch, device, out_dir):
     print(f"[verify] out shape={tuple(got.shape)} "
           f"got[0,:4]={got[0,:4].float().tolist()}")
 
-    # Phase-3b: full gated RMSNorm, w_rms baked at 1.0.
-    # o = l2norm(x) * 1/sqrt(HEAD_K); o_norm = o * rsqrt(mean(o^2)+eps) * silu(x).
+    # Phase-3b verify (o_proj kept as passthrough while debugging).
+    # ref = l2norm(x) * 1/sqrt(HEAD_K) * rsqrt(mean(o^2)+eps) * silu(x).
     xf = x_cpu.float()
     l2 = xf * torch.rsqrt((xf * xf).sum(-1, keepdim=True) + 1e-6)
     o = l2 * (HEAD_K ** -0.5)
@@ -1015,7 +1084,8 @@ def _run(ttnn_mod, torch, device, out_dir):
     g = got_f[0]
     r = ref[0]
     pcc = (g @ r / (g.norm() * r.norm() + 1e-12)).item()
-    print(f"[verify] rms_norm_gated path: max_abs={max_abs:.3e} pcc={pcc:.6f}")
+    print(f"[verify] rms_norm_gated path: "
+          f"max_abs={max_abs:.3e} pcc={pcc:.6f}")
 
 
 def main():
@@ -1031,7 +1101,11 @@ def main():
     _patch_passthrough(out_dir)
     _patch_l2norm(out_dir)
     _patch_rms_norm_gated(out_dir)
-    print("[gen] patched passthrough + l2norm + rms_norm_gated(debug) bodies",
+    # o_proj matmul primitive wired but currently non-deterministic (one
+    # cold-cache run produced the expected sum broadcast, subsequent runs
+    # pass the rms_norm_gated tile through unchanged). Tracked as part of
+    # BUG-15; keep the passthrough compute while debugging.
+    print("[gen] patched passthrough + l2norm + rms_norm_gated bodies",
           flush=True)
 
     device = ttnn.open_device(device_id=0)
