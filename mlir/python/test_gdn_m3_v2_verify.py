@@ -68,6 +68,7 @@ BI_SQ = 16
 BI_RINV = 17
 BI_SILU_Z = 18
 BI_W_O = 19
+BI_W_QKVZBA = 20
 
 
 # Semaphore ids are local to the owner core (tt-metal caps NUM_SEMAPHORES
@@ -138,6 +139,7 @@ NODE_CBS = {
         (BI_Z, 2, "z"),
         (BI_BETA_PRE, 2, "beta_pre"),
         (BI_A_PRE, 2, "a_pre"),
+        (BI_W_QKVZBA, 1, "w_qkvzba"),
     ],
     "q_conv": [
         (BI_Q, 2, "q"),
@@ -247,12 +249,14 @@ NODE_COMPUTE_EXTRA_CT = {
     "l2norm_k": [BI_SCALER, BI_SQ, BI_RINV],
     "rms_norm_gated": [BI_SCALER, BI_SQ, BI_RINV, BI_SILU_Z],
     "o_proj": [BI_W_O],
+    "qkvzba_proj": [BI_W_QKVZBA],
 }
 NODE_BRISC_EXTRA_CT = {
     "l2norm_q": [BI_SCALER],
     "l2norm_k": [BI_SCALER],
     "rms_norm_gated": [BI_SCALER],
     "o_proj": [BI_W_O],
+    "qkvzba_proj": [BI_W_QKVZBA],
 }
 
 
@@ -609,17 +613,6 @@ def _passthrough_body(src_cb, dst_cbs):
 
 
 def _patch_passthrough(out_dir):
-    # qkvzba_proj: 1 in → 6 out
-    _patch_body(
-        os.path.join(out_dir, "qkvzba_proj_compute.cpp"),
-        extra_includes=_COPY_INCLUDES,
-        pre_loop=(
-            "    compute_kernel_hw_startup(cb_x_norm, cb_q);\n"
-        ),
-        body=_passthrough_body(
-            "cb_x_norm",
-            ["cb_q", "cb_k", "cb_v", "cb_beta_pre", "cb_a_pre", "cb_z"]),
-    )
     for node, (in_cb, out_cb) in (
         ("q_conv", ("cb_q", "cb_q_c")),
         ("k_conv", ("cb_k", "cb_k_c")),
@@ -742,6 +735,84 @@ def _patch_o_proj(out_dir):
     # SEM_O_NORM_BACK]; cb_w_o lands at index 4.
     _patch_brisc_const_weight(
         os.path.join(out_dir, "o_proj_brisc.cpp"), ct_index=4)
+
+
+_QKVZBA_INCLUDES = (
+    '#include "api/compute/matmul.h"\n'
+    '#include "api/compute/eltwise_unary/eltwise_unary.h"\n'
+)
+
+
+# Fused projection: one matmul of x_norm × w_qkvzba, packed to all six
+# downstream CBs. First-light bakes w_qkvzba = all ones so every output
+# carries the same sum broadcast (q = k = v = z = beta_pre = a_pre);
+# per-output weight slices come in the next iteration.
+def _patch_qkvzba(out_dir):
+    extra_ct = (
+        "    constexpr uint32_t cb_w_qkvzba = "
+        "get_compile_time_arg_val(8);\n"
+    )
+    pre_loop = (
+        extra_ct
+        + "    compute_kernel_hw_startup<ckernel::SrcOrder::Reverse>("
+        "cb_x_norm, cb_w_qkvzba, cb_q);\n"
+        + "    cb_wait_front(cb_w_qkvzba, 1);\n"
+    )
+    body = """        matmul_init(cb_x_norm, cb_w_qkvzba, 1);
+        tile_regs_acquire();
+        matmul_tiles(cb_x_norm, cb_w_qkvzba, 0, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_q);
+        pack_tile(0, cb_q);
+        pack_reconfig_data_format(cb_k);
+        pack_tile(0, cb_k);
+        pack_reconfig_data_format(cb_v);
+        pack_tile(0, cb_v);
+        pack_reconfig_data_format(cb_z);
+        pack_tile(0, cb_z);
+        pack_reconfig_data_format(cb_beta_pre);
+        pack_tile(0, cb_beta_pre);
+        pack_reconfig_data_format(cb_a_pre);
+        pack_tile(0, cb_a_pre);
+        tile_regs_release();
+"""
+    _patch_body(
+        os.path.join(out_dir, "qkvzba_proj_compute.cpp"),
+        extra_includes=_QKVZBA_INCLUDES,
+        pre_loop=pre_loop,
+        body=body,
+    )
+    # qkvzba_proj BRISC CT so far: [iters, BI_X_NORM, SEM_X_NORM,
+    # SEM_X_NORM_BACK]; cb_w_qkvzba lands at index 4.
+    _patch_brisc_qkvzba_weight(
+        os.path.join(out_dir, "qkvzba_proj_brisc.cpp"), ct_index=4)
+
+
+_W_QKVZBA_CONST_INIT = """    cb_reserve_back(cb_w_qkvzba, 1);
+    {
+        uint32_t addr = get_write_ptr(cb_w_qkvzba);
+        volatile tt_l1_ptr uint16_t* p =
+            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(addr);
+        for (uint32_t i = 0; i < 1024; ++i) p[i] = 0x3F80;
+    }
+    cb_push_back(cb_w_qkvzba, 1);
+"""
+
+
+def _patch_brisc_qkvzba_weight(path, ct_index):
+    src = open(path).read()
+    extra = (
+        f"    constexpr uint32_t cb_w_qkvzba = "
+        f"get_compile_time_arg_val({ct_index});\n"
+    )
+    src = src.replace(
+        "    for (uint32_t i = 0; i < iters; i++) {\n",
+        extra + "\n" + _W_QKVZBA_CONST_INIT
+        + "    for (uint32_t i = 0; i < iters; i++) {\n",
+    )
+    with open(path, "w") as f:
+        f.write(src)
 
 
 _RMS_NORM_GATED_INCLUDES = (
@@ -1068,22 +1139,23 @@ def _run(ttnn_mod, torch, device, out_dir):
     print(f"[verify] out shape={tuple(got.shape)} "
           f"got[0,:4]={got[0,:4].float().tolist()}")
 
-    # Phase-3c o_proj matmul. ref = F.linear(rms_norm_gated, ones[H,H]).
+    # Phase-3d qkvzba + full downstream. All weights (qkvzba, o_norm, o_proj)
+    # baked to ones, so the chain collapses to a constant row. l2norm
+    # drops to sign(sum_x)/sqrt(HEAD_K), rms(o) scales it back to +/-1,
+    # and the gated multiply absorbs the sign into silu(sum_x), leaving
+    # 32 * |sum_x| * sigmoid(sum_x) in every column.
     xf = x_cpu.float()
-    l2 = xf * torch.rsqrt((xf * xf).sum(-1, keepdim=True) + 1e-6)
-    o = l2 * (HEAD_K ** -0.5)
-    inv_rms = torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + 1e-6)
-    silu_z = xf * torch.sigmoid(xf)
-    o_norm = o * inv_rms * silu_z
-    w_o = torch.ones(HIDDEN, HIDDEN, dtype=torch.float32)
-    ref = torch.nn.functional.linear(o_norm, w_o)
+    sum_x = xf[0].sum()
+    ref_val = HIDDEN * sum_x.abs() * torch.sigmoid(sum_x)
+    ref = torch.full((1, HIDDEN), ref_val.item(), dtype=torch.float32)
     got_f = got.float()
+    print(f"[verify] sum_x={sum_x.item():.6f} ref_val={ref_val.item():.6f}")
     print(f"[verify] ref[0,:4]={ref[0,:4].tolist()}")
     max_abs = (got_f[0] - ref[0]).abs().max().item()
     g = got_f[0]
     r = ref[0]
     pcc = (g @ r / (g.norm() * r.norm() + 1e-12)).item()
-    print(f"[verify] o_proj path: max_abs={max_abs:.3e} pcc={pcc:.6f}")
+    print(f"[verify] qkvzba+chain path: max_abs={max_abs:.3e} pcc={pcc:.6f}")
 
 
 def main():
@@ -1097,11 +1169,12 @@ def main():
     print(f"[gen] strategy + {len(result.cpp_paths)} cpp at {out_dir}",
           flush=True)
     _patch_passthrough(out_dir)
+    _patch_qkvzba(out_dir)
     _patch_l2norm(out_dir)
     _patch_rms_norm_gated(out_dir)
     _patch_o_proj(out_dir)
-    print("[gen] patched passthrough + l2norm + rms_norm_gated + o_proj "
-          "bodies", flush=True)
+    print("[gen] patched passthrough + qkvzba + l2norm + rms_norm_gated + "
+          "o_proj bodies", flush=True)
 
     device = ttnn.open_device(device_id=0)
     try:
