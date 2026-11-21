@@ -624,7 +624,6 @@ def _patch_passthrough(out_dir):
         ("q_conv", ("cb_q", "cb_q_c")),
         ("k_conv", ("cb_k", "cb_k_c")),
         ("v_conv", ("cb_v", "cb_v_c")),
-        ("o_proj", ("cb_o_norm", "cb_gdn_out")),
     ):
         _patch_body(
             os.path.join(out_dir, f"{node}_compute.cpp"),
@@ -725,10 +724,9 @@ def _patch_o_proj(out_dir):
         "cb_o_norm, cb_w_o, cb_gdn_out);\n"
         + "    cb_wait_front(cb_w_o, 1);\n"
     )
-    body = """        pack_reconfig_data_format(cb_gdn_out);
+    body = """        matmul_init(cb_o_norm, cb_w_o, 1);
         tile_regs_acquire();
-        matmul_init(cb_w_o, cb_o_norm, 0);
-        matmul_tiles(cb_w_o, cb_o_norm, 0, 0, 0);
+        matmul_tiles(cb_o_norm, cb_w_o, 0, 0, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_gdn_out);
@@ -1070,22 +1068,22 @@ def _run(ttnn_mod, torch, device, out_dir):
     print(f"[verify] out shape={tuple(got.shape)} "
           f"got[0,:4]={got[0,:4].float().tolist()}")
 
-    # Phase-3b verify (o_proj kept as passthrough while debugging).
-    # ref = l2norm(x) * 1/sqrt(HEAD_K) * rsqrt(mean(o^2)+eps) * silu(x).
+    # Phase-3c o_proj matmul. ref = F.linear(rms_norm_gated, ones[H,H]).
     xf = x_cpu.float()
     l2 = xf * torch.rsqrt((xf * xf).sum(-1, keepdim=True) + 1e-6)
     o = l2 * (HEAD_K ** -0.5)
     inv_rms = torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + 1e-6)
     silu_z = xf * torch.sigmoid(xf)
-    ref = o * inv_rms * silu_z
+    o_norm = o * inv_rms * silu_z
+    w_o = torch.ones(HIDDEN, HIDDEN, dtype=torch.float32)
+    ref = torch.nn.functional.linear(o_norm, w_o)
     got_f = got.float()
     print(f"[verify] ref[0,:4]={ref[0,:4].tolist()}")
     max_abs = (got_f[0] - ref[0]).abs().max().item()
     g = got_f[0]
     r = ref[0]
     pcc = (g @ r / (g.norm() * r.norm() + 1e-12)).item()
-    print(f"[verify] rms_norm_gated path: "
-          f"max_abs={max_abs:.3e} pcc={pcc:.6f}")
+    print(f"[verify] o_proj path: max_abs={max_abs:.3e} pcc={pcc:.6f}")
 
 
 def main():
@@ -1101,12 +1099,9 @@ def main():
     _patch_passthrough(out_dir)
     _patch_l2norm(out_dir)
     _patch_rms_norm_gated(out_dir)
-    # o_proj matmul primitive wired but currently non-deterministic (one
-    # cold-cache run produced the expected sum broadcast, subsequent runs
-    # pass the rms_norm_gated tile through unchanged). Tracked as part of
-    # BUG-15; keep the passthrough compute while debugging.
-    print("[gen] patched passthrough + l2norm + rms_norm_gated bodies",
-          flush=True)
+    _patch_o_proj(out_dir)
+    print("[gen] patched passthrough + l2norm + rms_norm_gated + o_proj "
+          "bodies", flush=True)
 
     device = ttnn.open_device(device_id=0)
     try:
