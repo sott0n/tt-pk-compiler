@@ -66,6 +66,7 @@ BI_GDN_OUT = 14
 BI_SCALER = 15
 BI_SQ = 16
 BI_RINV = 17
+BI_SILU_Z = 18
 
 
 # Semaphore ids are local to the owner core (tt-metal caps NUM_SEMAPHORES
@@ -175,6 +176,10 @@ NODE_CBS = {
         (BI_O, 2, "o"),
         (BI_Z, 2, "z"),
         (BI_O_NORM, 2, "o_norm"),
+        (BI_SCALER, 1, "scaler"),
+        (BI_SQ, 2, "sq"),
+        (BI_RINV, 2, "rinv"),
+        (BI_SILU_Z, 2, "silu_z"),
     ],
     "o_proj": [
         (BI_O_NORM, 2, "o_norm"),
@@ -238,10 +243,12 @@ NODE_OUTPUT_EDGES = {
 NODE_COMPUTE_EXTRA_CT = {
     "l2norm_q": [BI_SCALER, BI_SQ, BI_RINV],
     "l2norm_k": [BI_SCALER, BI_SQ, BI_RINV],
+    "rms_norm_gated": [BI_SCALER, BI_SQ, BI_RINV, BI_SILU_Z],
 }
 NODE_BRISC_EXTRA_CT = {
     "l2norm_q": [BI_SCALER],
     "l2norm_k": [BI_SCALER],
+    "rms_norm_gated": [BI_SCALER],
 }
 
 
@@ -517,6 +524,7 @@ def _bf32_bits(x):
 _ONE_BITS = _bf32_bits(1.0)
 _EPS_BITS = _bf32_bits(1e-6)
 _Q_SCALE_BITS = _bf32_bits(HEAD_K ** -0.5)
+_INV_HV_BITS = _bf32_bits(1.0 / HEAD_V)
 
 
 def _l2norm_body(cb_in, cb_out, post_bits):
@@ -579,18 +587,20 @@ _SCALER_INIT = """    cb_reserve_back(cb_scaler, 1);
 
 
 def _passthrough_body(src_cb, dst_cbs):
-    """Copy one input tile to every output CB via dst[0]."""
-    out = [
-        "        tile_regs_acquire();\n",
-        f"        reconfig_data_format_srca({src_cb});\n",
-        f"        copy_init({src_cb});\n",
-        f"        copy_tile({src_cb}, 0, 0);\n",
-        "        tile_regs_commit();\n",
-        "        tile_regs_wait();\n",
-    ]
+    """One acquire/commit/pack cycle per destination so each pack fires
+    against a fresh DST register state."""
+    out = []
     for dst in dst_cbs:
-        out.append(f"        pack_tile(0, {dst});\n")
-    out.append("        tile_regs_release();\n")
+        out.extend([
+            "        tile_regs_acquire();\n",
+            f"        reconfig_data_format_srca({src_cb});\n",
+            f"        copy_init({src_cb});\n",
+            f"        copy_tile({src_cb}, 0, 0);\n",
+            "        tile_regs_commit();\n",
+            "        tile_regs_wait();\n",
+            f"        pack_tile(0, {dst});\n",
+            "        tile_regs_release();\n",
+        ])
     return "".join(out)
 
 
@@ -653,9 +663,12 @@ def _patch_l2norm(out_dir):
         _patch_brisc_scaler(os.path.join(out_dir, f"{node}_brisc.cpp"))
 
 
-def _patch_brisc_scaler(path):
+def _patch_brisc_scaler(path, ct_index=4):
     src = open(path).read()
-    extra = "    constexpr uint32_t cb_scaler = get_compile_time_arg_val(4);\n"
+    extra = (
+        f"    constexpr uint32_t cb_scaler = "
+        f"get_compile_time_arg_val({ct_index});\n"
+    )
     src = src.replace(
         "    for (uint32_t i = 0; i < iters; i++) {\n",
         extra + "\n" + _SCALER_INIT
@@ -663,6 +676,60 @@ def _patch_brisc_scaler(path):
     )
     with open(path, "w") as f:
         f.write(src)
+
+
+_RMS_NORM_GATED_INCLUDES = (
+    '#include "api/compute/compute_kernel_api.h"\n'
+    '#include "api/compute/tile_move_copy.h"\n'
+    '#include "api/compute/eltwise_binary.h"\n'
+    '#include "api/compute/eltwise_binary_sfpu.h"\n'
+    '#include "api/compute/reduce.h"\n'
+    '#include "api/compute/bcast.h"\n'
+    '#include "api/compute/eltwise_unary/binop_with_scalar.h"\n'
+    '#include "api/compute/eltwise_unary/rsqrt.h"\n'
+)
+
+
+# First-light rms_norm_gated sub-step: output just silu(z). Full RMS
+# normalisation layering comes once the CB reuse + reduce flow is
+# debugged (BUG-15); silu alone proves the gate-side SFPU path works.
+def _rms_norm_gated_body():
+    return f"""        tile_regs_acquire();
+        reconfig_data_format_srca(cb_z);
+        copy_init(cb_z);
+        copy_tile(cb_z, 0, 0);
+        silu_tile_init();
+        silu_tile(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_o_norm);
+        tile_regs_release();
+"""
+
+
+def _patch_rms_norm_gated(out_dir):
+    extra_ct = (
+        "    constexpr uint32_t cb_scaler = get_compile_time_arg_val(4);\n"
+        "    constexpr uint32_t cb_sq = get_compile_time_arg_val(5);\n"
+        "    constexpr uint32_t cb_rinv = get_compile_time_arg_val(6);\n"
+        "    constexpr uint32_t cb_silu_z = get_compile_time_arg_val(7);\n"
+    )
+    pre_loop = (
+        extra_ct
+        + "    compute_kernel_hw_startup(cb_o, cb_o_norm);\n"
+        + "    cb_wait_front(cb_scaler, 1);\n"
+    )
+    _patch_body(
+        os.path.join(out_dir, "rms_norm_gated_compute.cpp"),
+        extra_includes=_RMS_NORM_GATED_INCLUDES,
+        pre_loop=pre_loop,
+        body=_rms_norm_gated_body(),
+    )
+    # rms_norm_gated BRISC has 2 input streams (o, z), so CT args are
+    # [iters, BI_O, SEM_O, SEM_O_BACK, BI_Z, SEM_Z, SEM_Z_BACK, ...].
+    # cb_scaler sits at index 7.
+    _patch_brisc_scaler(
+        os.path.join(out_dir, "rms_norm_gated_brisc.cpp"), ct_index=7)
 
 
 def _make_core_set(ttnn_mod, node):
@@ -870,10 +937,10 @@ def _run(ttnn_mod, torch, device, out_dir):
     print(f"[verify] out shape={tuple(got.shape)} "
           f"got[0,:4]={got[0,:4].float().tolist()}")
 
-    # Phase-3a expectation: with l2norm_q real and everything else
-    # passthrough, the pipeline forwards l2norm(x_norm) * 1/sqrt(HEAD_K).
-    ref = x_cpu.float()
-    ref = ref * torch.rsqrt((ref * ref).sum(-1, keepdim=True) + 1e-6)
+    # Phase-3a expectation: l2norm_q real, everything else passthrough.
+    # ref = l2norm(x) * (1/sqrt(HEAD_K)).
+    xf = x_cpu.float()
+    ref = xf * torch.rsqrt((xf * xf).sum(-1, keepdim=True) + 1e-6)
     ref = ref * (HEAD_K ** -0.5)
     got_f = got.float()
     print(f"[verify] ref[0,:4]={ref[0,:4].tolist()}")
@@ -896,6 +963,8 @@ def main():
           flush=True)
     _patch_passthrough(out_dir)
     _patch_l2norm(out_dir)
+    # rms_norm_gated SFPU body (silu + rms) still being debugged; leave
+    # the passthrough stub in place so the l2norm_q verify stays green.
     print("[gen] patched passthrough + l2norm bodies", flush=True)
 
     device = ttnn.open_device(device_id=0)
