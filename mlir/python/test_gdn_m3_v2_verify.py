@@ -41,7 +41,7 @@ HK_TILES = HEAD_K // 32
 HV_TILES = HEAD_V // 32
 HIDDEN_TILES = HIDDEN // 32
 
-ITERS = 1
+ITERS = int(os.environ.get("TT_PK_ITERS", "1"))
 TILE_BYTES = 2112
 
 
@@ -1165,13 +1165,16 @@ def _make_kernels(ttnn_mod, device, out_dir, L1_BASE,
 
 def _run(ttnn_mod, torch, device, out_dir):
     torch.manual_seed(0)
-    x_cpu = (torch.rand(B * T, HIDDEN, dtype=torch.float32) * 0.2 - 0.1).to(
-        torch.bfloat16)
+    # ITERS tiles stacked; row [i*32] carries iter i's input, rest zero.
+    x_cpu = torch.zeros(ITERS * 32, HIDDEN, dtype=torch.bfloat16)
+    for i in range(ITERS):
+        x_cpu[i * 32] = (torch.rand(
+            HIDDEN, dtype=torch.float32) * 0.2 - 0.1).to(torch.bfloat16)
     x_tt = ttnn_mod.from_torch(
         x_cpu, dtype=ttnn_mod.bfloat16, layout=ttnn_mod.TILE_LAYOUT,
         device=device, memory_config=ttnn_mod.DRAM_MEMORY_CONFIG)
     out_tt = ttnn_mod.allocate_tensor_on_device(
-        ttnn_mod.Shape([B * T, HIDDEN]), ttnn_mod.bfloat16,
+        ttnn_mod.Shape([ITERS * 32, HIDDEN]), ttnn_mod.bfloat16,
         ttnn_mod.TILE_LAYOUT, device, ttnn_mod.DRAM_MEMORY_CONFIG)
 
     L1_BASE = ttnn_mod.get_allocator_base_address(
@@ -1195,28 +1198,31 @@ def _run(ttnn_mod, torch, device, out_dir):
 
     got = ttnn_mod.to_torch(out_tt)
     print(f"[verify] x_cpu[0,:4]={x_cpu[0,:4].float().tolist()}")
-    print(f"[verify] out shape={tuple(got.shape)} "
+    print(f"[verify] out shape={tuple(got.shape)} ITERS={ITERS} "
           f"got[0,:4]={got[0,:4].float().tolist()}")
 
-    # Phase-3e qkvzba + conv + full downstream. qkvzba all-ones weight
-    # gives q = k = v = z = sum_x broadcast. Conv applies sigmoid so
-    # q_c = sigmoid(sum_x) broadcast (always positive). l2norm then rms
-    # drives magnitude back to +1, and the gated multiply plugs silu(z)
-    # straight through, giving HIDDEN * silu(sum_x) per column.
+    # qkvzba all-ones gives q=k=v=z=sum_x broadcast. Conv applies sigmoid
+    # so q_c=sigmoid(sum_x) broadcast (positive). l2norm then rms drives
+    # magnitude back to +1; gated multiply plugs silu(z) straight through.
+    # Result per iter: HIDDEN * silu(sum_x_iter) per column at row i*32.
     xf = x_cpu.float()
-    sum_x = xf[0].sum()
-    silu_sum = sum_x * torch.sigmoid(sum_x)
-    ref_val = HIDDEN * silu_sum
-    ref = torch.full((1, HIDDEN), ref_val.item(), dtype=torch.float32)
     got_f = got.float()
-    print(f"[verify] sum_x={sum_x.item():.6f} ref_val={ref_val.item():.6f}")
-    print(f"[verify] ref[0,:4]={ref[0,:4].tolist()}")
-    max_abs = (got_f[0] - ref[0]).abs().max().item()
-    g = got_f[0]
-    r = ref[0]
-    pcc = (g @ r / (g.norm() * r.norm() + 1e-12)).item()
-    print(f"[verify] qkvzba+conv+chain path: "
-          f"max_abs={max_abs:.3e} pcc={pcc:.6f}")
+    all_pass = True
+    for i in range(ITERS):
+        row = i * 32
+        sum_x = xf[row].sum()
+        silu_sum = sum_x * torch.sigmoid(sum_x)
+        ref_val = HIDDEN * silu_sum
+        ref = torch.full((HIDDEN,), ref_val.item(), dtype=torch.float32)
+        g = got_f[row]
+        max_abs = (g - ref).abs().max().item()
+        pcc = (g @ ref / (g.norm() * ref.norm() + 1e-12)).item()
+        print(f"[verify] iter={i} qkvzba+conv+chain path: "
+              f"sum_x={sum_x.item():.6f} ref_val={ref_val.item():.6f} "
+              f"max_abs={max_abs:.3e} pcc={pcc:.6f}")
+        if not (max_abs < 5e-2 and pcc > 0.999):
+            all_pass = False
+    print(f"[verify] all_iters_pass={all_pass}")
 
 
 def main():
