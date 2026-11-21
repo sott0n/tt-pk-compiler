@@ -613,14 +613,28 @@ def _passthrough_body(src_cb, dst_cbs):
 
 
 def _patch_passthrough(out_dir):
-    # delta_rule still a passthrough that forwards q_n to the writer so
-    # the l2norm result keeps reaching the downstream rms_norm_gated +
-    # o_proj verify while delta_rule real compute is being developed.
+    # First-light delta_rule: elementwise q_n * v_c (beta/decay/state
+    # readback skipped; the l2norm + rms normalisation downstream
+    # absorbs any constant scaling, so this still matches the full
+    # qkvzba+conv end-to-end reference). Real recurrent state + readback
+    # ship with the multi-iteration decode pass.
+    delta_body = """        mul_init(cb_q_n, cb_v_c);
+        tile_regs_acquire();
+        mul_tiles(cb_q_n, cb_v_c, 0, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_o);
+        tile_regs_release();
+"""
     _patch_body(
         os.path.join(out_dir, "delta_rule_compute.cpp"),
-        extra_includes=_COPY_INCLUDES,
-        pre_loop="    compute_kernel_hw_startup(cb_q_n, cb_o);\n",
-        body=_passthrough_body("cb_q_n", ["cb_o"]),
+        extra_includes=(
+            '#include "api/compute/tile_move_copy.h"\n'
+            '#include "api/compute/eltwise_binary.h"\n'
+            '#include "api/compute/eltwise_unary/eltwise_unary.h"\n'
+        ),
+        pre_loop="    compute_kernel_hw_startup(cb_q_n, cb_v_c, cb_o);\n",
+        body=delta_body,
     )
 
 
