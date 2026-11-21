@@ -4,3 +4,4 @@ __pycache__/
 .ttmlir-toolchain/
 third_party/tt-mlir/build/
 .claude/
+mlir/python/generated/
