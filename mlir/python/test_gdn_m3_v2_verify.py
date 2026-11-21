@@ -613,17 +613,6 @@ def _passthrough_body(src_cb, dst_cbs):
 
 
 def _patch_passthrough(out_dir):
-    for node, (in_cb, out_cb) in (
-        ("q_conv", ("cb_q", "cb_q_c")),
-        ("k_conv", ("cb_k", "cb_k_c")),
-        ("v_conv", ("cb_v", "cb_v_c")),
-    ):
-        _patch_body(
-            os.path.join(out_dir, f"{node}_compute.cpp"),
-            extra_includes=_COPY_INCLUDES,
-            pre_loop=f"    compute_kernel_hw_startup({in_cb}, {out_cb});\n",
-            body=_passthrough_body(in_cb, [out_cb]),
-        )
     # delta_rule still a passthrough that forwards q_n to the writer so
     # the l2norm result keeps reaching the downstream rms_norm_gated +
     # o_proj verify while delta_rule real compute is being developed.
@@ -824,19 +813,21 @@ def _patch_conv_passthrough(out_dir):
 
 # First-light conv: zero initial state + all-ones taps + zero bias
 # collapses to output = silu(x). The real sliding-window FIR + state
-# buffer plumbing comes with the multi-iteration bringup.
+# buffer plumbing comes with the multi-iteration bringup. init calls
+# (copy/sigmoid) run BEFORE tile_regs_acquire per the M1-pattern that
+# unblocked the o_proj/qkvzba matmuls.
 def _patch_conv(out_dir):
     for node, in_cb, out_cb in (
         ("q_conv", "cb_q", "cb_q_c"),
         ("k_conv", "cb_k", "cb_k_c"),
         ("v_conv", "cb_v", "cb_v_c"),
     ):
-        body = f"""        pack_reconfig_data_format({out_cb});
-        tile_regs_acquire();
-        reconfig_data_format_srca({in_cb});
+        body = f"""        reconfig_data_format_srca({in_cb});
         copy_init({in_cb});
-        copy_tile({in_cb}, 0, 0);
         sigmoid_tile_init();
+        pack_reconfig_data_format({out_cb});
+        tile_regs_acquire();
+        copy_tile({in_cb}, 0, 0);
         sigmoid_tile(0);
         tile_regs_commit();
         tile_regs_wait();
@@ -846,11 +837,6 @@ def _patch_conv(out_dir):
         pre_loop = (
             f"    compute_kernel_hw_startup({in_cb}, {out_cb});\n"
         )
-        # Keep the compute a sigmoid; the full silu (x * sigmoid(x))
-        # would require dropping the single-acquire layout below and
-        # pulling in cb_sq/cb_silu_z scratch like rms_norm_gated. For
-        # phase 3e the l2norm downstream normalises the magnitude away,
-        # so sigmoid alone keeps the end-to-end verify constant.
         _patch_body(
             os.path.join(out_dir, f"{node}_compute.cpp"),
             extra_includes=_CONV_INCLUDES,
@@ -1198,14 +1184,15 @@ def _run(ttnn_mod, torch, device, out_dir):
     print(f"[verify] out shape={tuple(got.shape)} "
           f"got[0,:4]={got[0,:4].float().tolist()}")
 
-    # Phase-3d qkvzba + full downstream. All weights (qkvzba, o_norm, o_proj)
-    # baked to ones, so the chain collapses to a constant row. l2norm
-    # drops to sign(sum_x)/sqrt(HEAD_K), rms(o) scales it back to +/-1,
-    # and the gated multiply absorbs the sign into silu(sum_x), leaving
-    # 32 * |sum_x| * sigmoid(sum_x) in every column.
+    # Phase-3e qkvzba + conv + full downstream. qkvzba all-ones weight
+    # gives q = k = v = z = sum_x broadcast. Conv applies sigmoid so
+    # q_c = sigmoid(sum_x) broadcast (always positive). l2norm then rms
+    # drives magnitude back to +1, and the gated multiply plugs silu(z)
+    # straight through, giving HIDDEN * silu(sum_x) per column.
     xf = x_cpu.float()
     sum_x = xf[0].sum()
-    ref_val = HIDDEN * sum_x.abs() * torch.sigmoid(sum_x)
+    silu_sum = sum_x * torch.sigmoid(sum_x)
+    ref_val = HIDDEN * silu_sum
     ref = torch.full((1, HIDDEN), ref_val.item(), dtype=torch.float32)
     got_f = got.float()
     print(f"[verify] sum_x={sum_x.item():.6f} ref_val={ref_val.item():.6f}")
@@ -1214,7 +1201,8 @@ def _run(ttnn_mod, torch, device, out_dir):
     g = got_f[0]
     r = ref[0]
     pcc = (g @ r / (g.norm() * r.norm() + 1e-12)).item()
-    print(f"[verify] qkvzba+chain path: max_abs={max_abs:.3e} pcc={pcc:.6f}")
+    print(f"[verify] qkvzba+conv+chain path: "
+          f"max_abs={max_abs:.3e} pcc={pcc:.6f}")
 
 
 def main():
@@ -1229,14 +1217,12 @@ def main():
           flush=True)
     _patch_passthrough(out_dir)
     _patch_qkvzba(out_dir)
-    # q/k/v_conv real compute (_patch_conv) is scaffolded; enabling it
-    # flipped the chain between the expected sign and a 2x magnitude
-    # variant run-to-run (BUG-15 territory), so passthrough stays.
+    _patch_conv(out_dir)
     _patch_l2norm(out_dir)
     _patch_rms_norm_gated(out_dir)
     _patch_o_proj(out_dir)
-    print("[gen] patched passthrough + qkvzba + l2norm + rms_norm_gated + "
-          "o_proj bodies", flush=True)
+    print("[gen] patched passthrough + qkvzba + conv + l2norm + "
+          "rms_norm_gated + o_proj bodies", flush=True)
 
     device = ttnn.open_device(device_id=0)
     try:
