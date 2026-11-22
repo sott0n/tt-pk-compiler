@@ -41,7 +41,7 @@ HK_TILES = HEAD_K // 32
 HV_TILES = HEAD_V // 32
 HIDDEN_TILES = HIDDEN // 32
 
-ITERS = int(os.environ.get("TT_PK_ITERS", "1"))
+ITERS = int(os.environ.get("TT_PK_ITERS", "8"))
 TILE_BYTES = 2112
 
 
