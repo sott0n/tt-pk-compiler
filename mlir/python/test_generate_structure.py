@@ -93,6 +93,48 @@ def _stacked_gdn_states(n_layers):
     return tuple(out)
 
 
+def _check_stack2_bridge(prob_name, topology, params, weight_rings,
+                         state_buffers):
+    prob = qwen36_27b_problem()
+    prob = replace(prob, mesh=MeshSpec(), weight_rings=weight_rings,
+                   state_buffers=state_buffers)
+    out = tempfile.mkdtemp(prefix=f"gen_{prob_name}_")
+    res = generate(prob, topology, params, out)
+    verify_structure(res)
+    bridge = "hidden_L0_L1"
+    sem_edges = [e for e in res.strategy.sem_graph if e.stream == bridge]
+    if not sem_edges:
+        raise AssertionError(f"{prob_name}: no sem edge for {bridge!r}")
+    e = sem_edges[0]
+    if (e.src, e.dst) != ("L0_o_proj", "L1_qkvzba_proj"):
+        raise AssertionError(
+            f"{prob_name}: bridge endpoints {(e.src, e.dst)} unexpected")
+    cbs = [c for c in res.strategy.cbs if c.name == bridge]
+    if not cbs:
+        raise AssertionError(f"{prob_name}: no CB for {bridge!r}")
+    by_path = {os.path.basename(p): p for p in res.cpp_paths}
+    prod = by_path["L0_o_proj_ncrisc.cpp"]
+    cons = by_path["L1_qkvzba_proj_brisc.cpp"]
+    with open(prod) as f:
+        prod_src = f.read()
+    with open(cons) as f:
+        cons_src = f.read()
+    for needle in (f"cb_{bridge}", f"noc_inline_dw_write({bridge}_sem",
+                   f"sem_{bridge}_back"):
+        if needle not in prod_src:
+            raise AssertionError(
+                f"{prob_name}: producer {prod} missing {needle!r}")
+    for needle in (f"cb_{bridge}", f"sem_{bridge}_in",
+                   f"noc_semaphore_wait_min(sem_{bridge}_in",
+                   f"cb_push_back(cb_{bridge}"):
+        if needle not in cons_src:
+            raise AssertionError(
+                f"{prob_name}: consumer {cons} missing {needle!r}")
+    print(f"[PASS] {prob_name}: bridge {bridge} at "
+          f"{e.src}->{e.dst}, sem_id={e.sem_id}, "
+          f"sem_back_id={e.sem_back_id}, ring_depth={e.ring_depth}")
+
+
 def main():
     _run("decoder_tp1", decoder_layer_topology(),
          StrategyParams(roles=RoleCount(worker=36)))
@@ -112,6 +154,13 @@ def main():
          StrategyParams(roles=RoleCount(streamer=2, worker=72, tail=2)),
          weight_rings=_stacked_gdn_rings(2),
          state_buffers=_stacked_gdn_states(2))
+    _check_stack2_bridge(
+        "gdn_stack2_bridge",
+        stacked_topology((gdn_topology(), gdn_topology()),
+                         name="qwen36.gdn_stack2_bridge"),
+        StrategyParams(roles=RoleCount(streamer=2, worker=72, tail=2)),
+        weight_rings=_stacked_gdn_rings(2),
+        state_buffers=_stacked_gdn_states(2))
     print("OK")
 
 
