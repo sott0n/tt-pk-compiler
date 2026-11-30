@@ -92,6 +92,32 @@ def decoder_layer_topology() -> Topology:
     )
 
 
+# strategy.py keys roles, CBs, and sem edges by node and stream name
+# only, so flattening two layers with shared names would alias them onto
+# the same cores. Prefix each layer to keep them disjoint. Inter-layer
+# connections stay the caller's job: no stream crosses the prefix.
+def stacked_topology(
+    layers: Tuple[Topology, ...], name: str
+) -> Topology:
+    if not layers:
+        raise ValueError("stacked_topology: need at least one layer")
+    nodes: list = []
+    for i, layer in enumerate(layers):
+        prefix = f"L{i}_"
+        for node in layer.nodes:
+            nodes.append(TopologyNode(
+                name=prefix + node.name,
+                role=node.role,
+                consumes=tuple(prefix + s for s in node.consumes),
+                produces=tuple(prefix + s for s in node.produces),
+                tile_rates=tuple(
+                    (prefix + s, r) for s, r in node.tile_rates),
+                output_cycle=tuple(
+                    (prefix + s, c) for s, c in node.output_cycle),
+            ))
+    return Topology(name=name, nodes=tuple(nodes))
+
+
 # GDN (Gated DeltaNet) decode-time topology, matching torch
 # gated_deltanet_forward end to end. qkvzba_proj is one fused projection
 # whose six output streams (q, k, v, z, beta_pre, a_pre) feed the rest:
