@@ -43,6 +43,12 @@ class TopologyNode:
 class Topology:
     name: str
     nodes: Tuple[TopologyNode, ...] = field(default_factory=tuple)
+    # Boundary hooks for stacked_topology. input_consumer is the local
+    # node that absorbs the hidden stream the prior layer emits above
+    # it; output_producer is the symmetric exit. Both empty means the
+    # topology cannot be stacked (attention/decoder stay stand-alone).
+    input_consumer: str = ""
+    output_producer: str = ""
 
 
 def attention_topology() -> Topology:
@@ -94,22 +100,44 @@ def decoder_layer_topology() -> Topology:
 
 # strategy.py keys roles, CBs, and sem edges by node and stream name
 # only, so flattening two layers with shared names would alias them onto
-# the same cores. Prefix each layer to keep them disjoint. Inter-layer
-# connections stay the caller's job: no stream crosses the prefix.
+# the same cores. Prefix each layer to keep them disjoint. A boundary
+# stream "hidden_L{i}_L{i+1}" sits outside the prefix scheme: each
+# layer's output_producer gains it on produces, and the next layer's
+# input_consumer gains it on consumes, so sem_graph derivation picks up
+# one CB + sem pair per boundary unchanged.
 def stacked_topology(
     layers: Tuple[Topology, ...], name: str
 ) -> Topology:
     if not layers:
         raise ValueError("stacked_topology: need at least one layer")
+    bridges = []
+    for i in range(len(layers) - 1):
+        prev = layers[i]
+        nxt = layers[i + 1]
+        if not prev.output_producer or not nxt.input_consumer:
+            raise ValueError(
+                f"stacked_topology: boundary {i}->{i + 1} missing hook "
+                f"(layer {i}.output_producer={prev.output_producer!r}, "
+                f"layer {i + 1}.input_consumer={nxt.input_consumer!r})")
+        bridges.append(
+            (i, prev.output_producer, nxt.input_consumer,
+             f"hidden_L{i}_L{i + 1}"))
+    extra_produces: dict = {}
+    extra_consumes: dict = {}
+    for (i, prod, cons, stream) in bridges:
+        extra_produces.setdefault((i, prod), []).append(stream)
+        extra_consumes.setdefault((i + 1, cons), []).append(stream)
     nodes: list = []
     for i, layer in enumerate(layers):
         prefix = f"L{i}_"
         for node in layer.nodes:
+            ep = tuple(extra_produces.get((i, node.name), ()))
+            ec = tuple(extra_consumes.get((i, node.name), ()))
             nodes.append(TopologyNode(
                 name=prefix + node.name,
                 role=node.role,
-                consumes=tuple(prefix + s for s in node.consumes),
-                produces=tuple(prefix + s for s in node.produces),
+                consumes=tuple(prefix + s for s in node.consumes) + ec,
+                produces=tuple(prefix + s for s in node.produces) + ep,
                 tile_rates=tuple(
                     (prefix + s, r) for s, r in node.tile_rates),
                 output_cycle=tuple(
@@ -147,4 +175,6 @@ def gdn_topology() -> Topology:
             TopologyNode("o_proj", "worker", ("o_norm",), ("gdn_out",)),
             TopologyNode("gdn_writer", "tail", ("gdn_out",), ()),
         ),
+        input_consumer="qkvzba_proj",
+        output_producer="o_proj",
     )
