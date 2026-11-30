@@ -17,7 +17,8 @@ from tt_pk.params import RoleCount, StrategyParams
 from tt_pk.problem import MeshSpec, StateBufferSpec, WeightRingSpec
 from tt_pk.qwen36 import qwen36_27b_problem
 from tt_pk.qwen36_topology import (attention_topology,
-                                   decoder_layer_topology, gdn_topology)
+                                   decoder_layer_topology, gdn_topology,
+                                   stacked_topology)
 
 
 def _run(name, topology, params, mesh=MeshSpec(),
@@ -68,6 +69,30 @@ def _gdn_states():
     )
 
 
+def _stacked_gdn_rings(n_layers):
+    out = []
+    for i in range(n_layers):
+        p = f"L{i}_"
+        for r in _gdn_rings():
+            out.append(WeightRingSpec(
+                name=p + r.name, stages=r.stages,
+                tile_count=r.tile_count, dtype=r.dtype,
+                nodes=tuple(p + x for x in r.nodes)))
+    return tuple(out)
+
+
+def _stacked_gdn_states(n_layers):
+    out = []
+    for i in range(n_layers):
+        p = f"L{i}_"
+        for s in _gdn_states():
+            out.append(StateBufferSpec(
+                name=p + s.name, tile_count=s.tile_count,
+                dtype=s.dtype,
+                nodes=tuple(p + x for x in s.nodes)))
+    return tuple(out)
+
+
 def main():
     _run("decoder_tp1", decoder_layer_topology(),
          StrategyParams(roles=RoleCount(worker=36)))
@@ -81,6 +106,12 @@ def main():
     _run("gdn_tp1", gdn_topology(),
          StrategyParams(roles=RoleCount(streamer=1, worker=36, tail=1)),
          weight_rings=_gdn_rings(), state_buffers=_gdn_states())
+    _run("gdn_stack2",
+         stacked_topology((gdn_topology(), gdn_topology()),
+                          name="qwen36.gdn_stack2"),
+         StrategyParams(roles=RoleCount(streamer=2, worker=72, tail=2)),
+         weight_rings=_stacked_gdn_rings(2),
+         state_buffers=_stacked_gdn_states(2))
     print("OK")
 
 
