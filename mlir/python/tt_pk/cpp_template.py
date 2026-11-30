@@ -219,11 +219,15 @@ def _render_compute_brisc(
         lines.append(
             f"        noc_semaphore_wait_min(sem_{e.stream}_in, "
             f"(i + 1) * {e.tile_rate_in});")
-        # cb_reserve_back returning in iter i>=1 means COMPUTE popped
-        # the prior rate_in tiles, so the producer may overwrite those
-        # ring slots now.
+        # cb_reserve_back(ring_depth) blocks until pages_acked ==
+        # pages_received, so the sem_back inc below reflects an actual
+        # COMPUTE pop rather than only local free-slot availability.
+        # Reserving only tile_rate_in slots returns as soon as the local
+        # ring has one free page — before COMPUTE has popped the oldest
+        # pending tile — which lets the back-sem race ahead and the
+        # producer overwrites a slot the consumer still holds at wrap.
         lines.append(
-            f"        cb_reserve_back(cb_{e.stream}, {e.tile_rate_in});")
+            f"        cb_reserve_back(cb_{e.stream}, {e.ring_depth});")
         lines.append("        if (i > 0) {")
         lines.append(
             f"            uint64_t sem_back = get_noc_addr(")
