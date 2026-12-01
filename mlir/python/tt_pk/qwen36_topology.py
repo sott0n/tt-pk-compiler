@@ -49,6 +49,11 @@ class Topology:
     # topology cannot be stacked (attention/decoder stay stand-alone).
     input_consumer: str = ""
     output_producer: str = ""
+    # Layer-level loop count. One Topology describes one kind of layer;
+    # iter_count says how many times the host (or Agent) replays this one
+    # layer's kernel set against successive weight / state slots. The
+    # compiler emits one layer's worth of kernels regardless.
+    iter_count: int = 1
 
 
 def attention_topology() -> Topology:

@@ -84,6 +84,11 @@ class Strategy:
     state_buffers: Tuple[StateBufferLayout, ...] = ()
     mesh: MeshSpec = MeshSpec()
     params: StrategyParams = field(default_factory=StrategyParams)
+    # Layer-level loop count carried from the Topology. The host replays
+    # this one layer's kernel set iter_count times against the weight
+    # ring and state buffer slots; the compiler never materialises the
+    # outer loop.
+    iter_count: int = 1
 
 
 class StrategyError(ValueError):
@@ -316,4 +321,5 @@ def compute_strategy(
     _check_l1_budget(problem.hardware, cbs, rings, states)
     return Strategy(roles=roles, cbs=cbs, sem_graph=sem_graph,
                     weight_rings=rings, state_buffers=states,
-                    mesh=problem.mesh, params=params)
+                    mesh=problem.mesh, params=params,
+                    iter_count=topology.iter_count)

@@ -67,6 +67,7 @@ def _emit_body(name: str, strategy: Strategy, mesh_attr: str = "") -> str:
     attrs.append(
         f"tt_pk.mesh = <tp_axis = {strategy.mesh.tp_axis}, "
         f"pp_axis = {strategy.mesh.pp_axis}>")
+    attrs.append(f"tt_pk.iter_count = {strategy.iter_count}")
     attrs.append(
         "tt_pk.roles = " + _fmt_list(_fmt_role(r) for r in strategy.roles))
     attrs.append(

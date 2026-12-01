@@ -193,7 +193,8 @@ def verify_structure(result: GenerationResult) -> None:
     if mlir.count("{") != mlir.count("}"):
         raise VerifyError(
             f"{result.mlir_path}: braces unbalanced")
-    for attr in ("tt_pk.mesh", "tt_pk.roles", "tt_pk.cbs", "tt_pk.sems",
-                 "tt_pk.weight_rings", "tt_pk.state_buffers"):
+    for attr in ("tt_pk.mesh", "tt_pk.iter_count", "tt_pk.roles",
+                 "tt_pk.cbs", "tt_pk.sems", "tt_pk.weight_rings",
+                 "tt_pk.state_buffers"):
         if attr not in mlir:
             raise VerifyError(f"{result.mlir_path}: missing {attr}")
