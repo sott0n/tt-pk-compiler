@@ -71,12 +71,15 @@ _CPP_COMMON = (
     "for (uint32_t i = 0; i < iters; i++)",
 )
 _COMPUTE_GAP = ("// ===== Agent compute here =====", "// ===== end =====")
-# Iter-0 DST zero-init prologue: a tile_regs_acquire/release pair gated on
-# i==0. Release ZEROACCs DST, so iter 0's matmul_tiles starts at zero
-# independent of boot-time ex_zeroacc timing.
+# Iter-0 DST zero-init prologue: the full LLK 4-step handshake
+# (MATH acquire+commit, PACK wait+release) gated on i==0. Release
+# ZEROACCs DST; commit+wait keep the MATH/PACK sync semaphores in
+# lockstep so later compute does not drift.
 _DST_ZERO_PROLOGUE = (
     "if (i == 0) {",
     "tile_regs_acquire();",
+    "tile_regs_commit();",
+    "tile_regs_wait();",
     "tile_regs_release();",
 )
 

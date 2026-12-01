@@ -267,16 +267,16 @@ def _render_compute(
         slot += 1
     lines.append("")
     lines.append("    for (uint32_t i = 0; i < iters; i++) {")
-    # DST is only zeroed by tile_regs_release(ZEROACC) at the end of a
-    # prior acquire/release pair, or by firmware boot. Boot-time zeroing
-    # lands at a binary-offset-dependent moment: iter 0's accumulator
-    # state is not guaranteed under per-node ITERS rewrites. Force one
-    # deterministic release on iter 0 so matmul_tiles starts from DST=0.
-    # llk_math_pack_sync_init runs inside compute_kernel_hw_startup, so
-    # this must sit after the hw_startup call the host-side patcher
-    # inserts into pre_loop — hence inside the for body, not above it.
+    # Iter-0 DST zero-prime. Release ZEROACCs DST; the full LLK
+    # handshake (MATH: acquire -> commit, PACK: wait -> release) must
+    # run on both threads so the MATH/PACK sync semaphores stay in
+    # lockstep. Dropping commit+wait skews the counter and corrupts
+    # every subsequent pack. Sits inside the loop so it fires after
+    # the hw_startup call the host patcher inserts into pre_loop.
     lines.append("        if (i == 0) {")
     lines.append("            tile_regs_acquire();")
+    lines.append("            tile_regs_commit();")
+    lines.append("            tile_regs_wait();")
     lines.append("            tile_regs_release();")
     lines.append("        }")
     for e in in_edges:
