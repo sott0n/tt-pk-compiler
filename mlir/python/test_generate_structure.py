@@ -18,6 +18,7 @@ from tt_pk.problem import MeshSpec, StateBufferSpec, WeightRingSpec
 from tt_pk.qwen36 import qwen36_27b_problem
 from tt_pk.qwen36_topology import (attention_topology,
                                    decoder_layer_topology, gdn_topology,
+                                   qwen36_decode_topology,
                                    stacked_topology)
 
 
@@ -86,6 +87,60 @@ def _gdn_states():
     )
 
 
+_GDN_NODE_NAMES = (
+    "x_norm_reader", "qkvzba_proj", "q_conv", "k_conv", "v_conv",
+    "l2norm_q", "l2norm_k", "delta_rule", "rms_norm_gated", "o_proj",
+    "gdn_writer")
+_ATTN_NODE_NAMES = (
+    "reader_q", "reader_k", "reader_v", "qk", "softmax", "pv",
+    "concat_heads", "writer")
+
+
+def _run_mixed(name, gdn_iter, attn_iter,
+               expected_gdn_cpp, expected_attn_cpp):
+    topology = qwen36_decode_topology(gdn_iter=gdn_iter,
+                                      attn_iter=attn_iter,
+                                      name=f"qwen36.{name}")
+    params = StrategyParams(
+        roles=RoleCount(streamer=4, worker=36, hub=4, tail=4))
+    prob = replace(qwen36_27b_problem(), mesh=MeshSpec(),
+                   weight_rings=_gdn_rings(),
+                   state_buffers=_gdn_states())
+    out = tempfile.mkdtemp(prefix=f"gen_{name}_")
+    res = generate(prob, topology, params, out)
+    verify_structure(res)
+    expected = expected_gdn_cpp + expected_attn_cpp
+    if len(res.cpp_paths) != expected:
+        raise AssertionError(
+            f"{name}: cpp count {len(res.cpp_paths)} != {expected} "
+            f"(gdn {expected_gdn_cpp} + attn {expected_attn_cpp})")
+    by_node = dict(res.strategy.iter_count_by_node)
+    for n in _GDN_NODE_NAMES:
+        if by_node.get(n) != gdn_iter:
+            raise AssertionError(
+                f"{name}: node {n!r} iter_count {by_node.get(n)} "
+                f"!= {gdn_iter}")
+    for n in _ATTN_NODE_NAMES:
+        if by_node.get(n) != attn_iter:
+            raise AssertionError(
+                f"{name}: node {n!r} iter_count {by_node.get(n)} "
+                f"!= {attn_iter}")
+    with open(res.mlir_path) as f:
+        mlir = f.read()
+    for n in _GDN_NODE_NAMES:
+        needle = f'node = "{n}", iter_count = {gdn_iter}'
+        if needle not in mlir:
+            raise AssertionError(f"{name}: mlir missing {needle!r}")
+    for n in _ATTN_NODE_NAMES:
+        needle = f'node = "{n}", iter_count = {attn_iter}'
+        if needle not in mlir:
+            raise AssertionError(f"{name}: mlir missing {needle!r}")
+    print(f"[PASS] {name}: {len(res.cpp_paths)} cpp "
+          f"(gdn {expected_gdn_cpp} iter={gdn_iter} + "
+          f"attn {expected_attn_cpp} iter={attn_iter}), "
+          f"out_dir={res.out_dir}")
+
+
 def main():
     _run("decoder_tp1", decoder_layer_topology(),
          StrategyParams(roles=RoleCount(worker=36)))
@@ -137,6 +192,9 @@ def main():
          StrategyParams(roles=RoleCount(streamer=4, worker=24, hub=4,
                                        tail=4)),
          expected_iter_count=16, expected_cpp_count=attn_cpp_single)
+    _run_mixed("qwen36_decode_48_16", gdn_iter=48, attn_iter=16,
+               expected_gdn_cpp=gdn_cpp_single,
+               expected_attn_cpp=attn_cpp_single)
     print("OK")
 
 
