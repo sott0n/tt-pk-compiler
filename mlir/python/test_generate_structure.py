@@ -16,7 +16,8 @@ from tt_pk.generate import generate, verify_shared_state, verify_structure
 from tt_pk.params import RoleCount, StrategyParams
 from tt_pk.problem import MeshSpec, StateBufferSpec, WeightRingSpec
 from tt_pk.qwen36 import qwen36_27b_problem
-from tt_pk.qwen36_topology import (attention_topology,
+from tt_pk.qwen36_topology import (Topology, TopologyNode,
+                                   attention_topology,
                                    decoder_layer_topology, gdn_topology,
                                    qwen36_decode_topology,
                                    qwen36_handoff,
@@ -145,9 +146,19 @@ def _run_mixed(name, gdn_iter, attn_iter,
         if ct_decl not in src:
             raise AssertionError(
                 f"{name}: {p} missing CT arg[0] = iters declaration")
+    attn_edges = [e for e in res.strategy.sem_graph
+                  if e.src in _ATTN_NODE_NAMES
+                  or e.dst in _ATTN_NODE_NAMES]
+    for e in attn_edges:
+        if e.tile_rate_in != e.tile_rate_out:
+            raise AssertionError(
+                f"{name}: attn edge {e.stream!r} "
+                f"{e.src}->{e.dst} rate_in={e.tile_rate_in} "
+                f"!= rate_out={e.tile_rate_out}")
     print(f"[PASS] {name}: {len(res.cpp_paths)} cpp "
           f"(gdn {expected_gdn_cpp} iter={gdn_iter} + "
           f"attn {expected_attn_cpp} iter={attn_iter}), "
+          f"attn edges rate-parity OK ({len(attn_edges)}), "
           f"out_dir={res.out_dir}")
 
 
@@ -253,6 +264,42 @@ def _run_handoff_identity_mismatch():
         "handoff_identity_mismatch: expected VerifyError, got none")
 
 
+def _run_rate_mismatch():
+    # Producer declares rate_out=2, consumer declares rate_in=4 on the
+    # same stream. compute_strategy must reject before any cpp is emitted;
+    # guards the attn deadlock discovered on BH where reader_q pushed 1
+    # tile/iter against qk's rate_in=4.
+    bad = Topology(
+        name="qwen36.rate_mismatch_fixture",
+        nodes=(
+            TopologyNode("src", "streamer", (), ("x",),
+                         tile_rates=(("x", 2),)),
+            TopologyNode("dst", "tail", ("x",), (),
+                         tile_rates=(("x", 4),)),
+        ),
+        input_consumer="src",
+        output_producer="src",
+    )
+    params = StrategyParams(roles=RoleCount(streamer=1, tail=1))
+    prob = replace(qwen36_27b_problem(), mesh=MeshSpec(),
+                   weight_rings=(), state_buffers=())
+    try:
+        compute_strategy(prob, bad, params)
+    except StrategyError as e:
+        msg = str(e)
+        for needle in ("rate_out=2", "rate_in=4", "'x'",
+                       "'src'", "'dst'"):
+            if needle not in msg:
+                raise AssertionError(
+                    f"rate_mismatch: StrategyError missing {needle!r}: "
+                    f"{e}")
+        print("[PASS] rate_mismatch: StrategyError raised "
+              "(rate_in=4 vs rate_out=2 on stream 'x')")
+        return
+    raise AssertionError(
+        "rate_mismatch: expected StrategyError, got none")
+
+
 def _run_l1_overflow():
     # A 384-tile ring at bf16 (810 KiB) plus the default qkvzba 32-tile
     # and the CBs lands past the 1.5 MiB budget on qkvzba_proj; max_iter
@@ -340,6 +387,7 @@ def main():
                  expected_attn_cpp=attn_cpp_single)
     _run_handoff_scaffold(seq_len=128, gdn_iter=48, attn_iter=16)
     _run_handoff_identity_mismatch()
+    _run_rate_mismatch()
     _run_l1_overflow()
     print("OK")
 
