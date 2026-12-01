@@ -19,6 +19,7 @@ from tt_pk.qwen36 import qwen36_27b_problem
 from tt_pk.qwen36_topology import (attention_topology,
                                    decoder_layer_topology, gdn_topology,
                                    qwen36_decode_topology,
+                                   qwen36_prefill_topology,
                                    stacked_topology)
 from tt_pk.strategy import StrategyError, compute_strategy
 
@@ -149,6 +150,46 @@ def _run_mixed(name, gdn_iter, attn_iter,
           f"out_dir={res.out_dir}")
 
 
+def _run_prefill(name, seq_len, expected_gdn_cpp, expected_attn_cpp):
+    topology = qwen36_prefill_topology(seq_len=seq_len,
+                                       name=f"qwen36.{name}")
+    params = StrategyParams(
+        roles=RoleCount(streamer=4, worker=36, hub=4, tail=4))
+    prob = replace(qwen36_27b_problem(), mesh=MeshSpec(),
+                   weight_rings=_gdn_rings(),
+                   state_buffers=_gdn_states())
+    out = tempfile.mkdtemp(prefix=f"gen_{name}_")
+    res = generate(prob, topology, params, out)
+    verify_structure(res)
+    expected = expected_gdn_cpp + expected_attn_cpp
+    if len(res.cpp_paths) != expected:
+        raise AssertionError(
+            f"{name}: cpp count {len(res.cpp_paths)} != {expected} "
+            f"(gdn {expected_gdn_cpp} + attn {expected_attn_cpp})")
+    by_node = dict(res.strategy.iter_count_by_node)
+    for n in _GDN_NODE_NAMES + _ATTN_NODE_NAMES:
+        if by_node.get(n) != seq_len:
+            raise AssertionError(
+                f"{name}: node {n!r} iter_count {by_node.get(n)} "
+                f"!= seq_len={seq_len}")
+    with open(res.mlir_path) as f:
+        mlir = f.read()
+    for n in _GDN_NODE_NAMES + _ATTN_NODE_NAMES:
+        needle = f'node = "{n}", iter_count = {seq_len}'
+        if needle not in mlir:
+            raise AssertionError(f"{name}: mlir missing {needle!r}")
+    ct_decl = "constexpr uint32_t iters = get_compile_time_arg_val(0);"
+    for p in res.cpp_paths:
+        with open(p) as f:
+            src = f.read()
+        if ct_decl not in src:
+            raise AssertionError(
+                f"{name}: {p} missing CT arg[0] = iters declaration")
+    print(f"[PASS] {name}: {len(res.cpp_paths)} cpp "
+          f"(gdn {expected_gdn_cpp} + attn {expected_attn_cpp}), "
+          f"seq_len={seq_len}, out_dir={res.out_dir}")
+
+
 def _run_l1_overflow():
     # A 384-tile ring at bf16 (810 KiB) plus the default qkvzba 32-tile
     # and the CBs lands past the 1.5 MiB budget on qkvzba_proj; max_iter
@@ -231,6 +272,9 @@ def main():
     _run_mixed("qwen36_decode_48_16", gdn_iter=48, attn_iter=16,
                expected_gdn_cpp=gdn_cpp_single,
                expected_attn_cpp=attn_cpp_single)
+    _run_prefill("qwen36_prefill_scaffold", seq_len=128,
+                 expected_gdn_cpp=gdn_cpp_single,
+                 expected_attn_cpp=attn_cpp_single)
     _run_l1_overflow()
     print("OK")
 

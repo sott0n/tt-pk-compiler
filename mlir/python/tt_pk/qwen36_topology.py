@@ -189,6 +189,40 @@ def qwen36_decode_topology(
     )
 
 
+# Prefill phase companion to qwen36_decode_topology. Same node set (one
+# gdn layer plus one renamed attn layer against the same core pool), so
+# the emitted scaffold has the same shape — the kernel binary's outer
+# `for (i < iters)` loop is unchanged. The semantic distinction is the
+# iter_count unit: in prefill one iter is one token of the active layer
+# (host walks layers externally, kernel walks seq_len tokens internally),
+# in decode one iter is one layer of the active token (host walks tokens
+# externally, kernel walks num_layers internally). Both gdn and attn
+# nodes share seq_len here; prefill is a per-layer launch and the host
+# switches between the gdn-shaped and attn-shaped kernels as it advances
+# through the 48 + 16 layer stack. Inter-phase handoff (K/V cache and
+# recurrent-S write by prefill, read by decode) is not modeled on the
+# Topology yet — a later slice adds a StateBufferSpec kind or a shared
+# DRAM pool for it.
+def qwen36_prefill_topology(
+    seq_len: int,
+    name: str = "qwen36.prefill_mixed",
+) -> Topology:
+    if seq_len < 1:
+        raise ValueError(
+            f"qwen36_prefill_topology: seq_len must be >= 1, got {seq_len}")
+    from dataclasses import replace
+    gdn = gdn_topology()
+    attn = _rename_streams(attention_topology(), "attn")
+    gdn_nodes = tuple(replace(n, iter_count=seq_len) for n in gdn.nodes)
+    attn_nodes = tuple(replace(n, iter_count=seq_len) for n in attn.nodes)
+    return Topology(
+        name=name,
+        nodes=gdn_nodes + attn_nodes,
+        input_consumer=gdn.input_consumer,
+        output_producer=attn.output_producer,
+    )
+
+
 def gdn_topology() -> Topology:
     return Topology(
         name="qwen36.gdn",
