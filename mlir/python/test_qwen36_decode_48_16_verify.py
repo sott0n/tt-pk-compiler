@@ -1,11 +1,19 @@
-"""M4-HW-1 agent-side: qwen36_decode_topology(48, 16) on BH p150.
+"""qwen36_decode_topology(48, 16) on BH p150, with per-iter numerical check.
 
 Launches the 45 compiler-emitted cpp (29 GDN iter=48 + 16 attn iter=16)
-in one ttnn.generic_op. GDN half reuses the M3 compute patches that
-proved the gdn_topology bring-up; attn half uses tile-copy passthrough
-so the sem pipeline (ring_depth / tile_rate parity landed in main)
-completes a token's forward pass end to end. Numbers are collected but
-not asserted: hang-free bar only.
+in one ttnn.generic_op. GDN half reuses the M3 compute patches; attn
+half uses tile-copy passthrough so the sem pipeline completes a token's
+forward pass end to end.
+
+Reference:
+- GDN: all-ones qkvzba const-init collapses each iter to the M3 v2
+  closed form ref_val = HIDDEN * silu(sum_x_iter) at row i*32. Tolerance
+  reuses M3 v2's BF16-grounded floor (~5e-2); a tighter bar is not
+  physically reachable with the 11-hop BF16 pipeline.
+- Attn: concat_heads emits iter i's tile 0 of ATTN_OUT, which (through
+  the per-stage copy_tile src_tile = t % src_rate selection) is Q tile 0
+  of iter i. Every pack stage is a BF16 roundtrip through DST float32,
+  which is lossless, so the compare is bit-exact up to fp32 cast noise.
 """
 
 import os
@@ -659,7 +667,91 @@ def _run(ttnn_mod, torch, device, out_dir):
           f"first_row[:4]={attn_out[0, :4].tolist()} "
           f"abs_max={attn_out.abs().max().item():.3e} "
           f"abs_mean={attn_out.abs().mean().item():.3e}", flush=True)
-    return wall, len(kernels)
+    gdn_ok, gdn_max_abs, gdn_pcc, gdn_tol, gdn_fail_iter = _verify_gdn(
+        torch, x_cpu, gdn_out)
+    attn_ok, attn_max_abs, attn_pcc, attn_tol = _verify_attn(
+        torch, attn_q_cpu, attn_out)
+    print(f"[verify] gdn {'PASS' if gdn_ok else 'FAIL'} "
+          f"max_abs={gdn_max_abs:.3e} tol={gdn_tol:.3e} "
+          f"min_pcc={gdn_pcc:.6f}"
+          + ("" if gdn_ok else f" fail_iter={gdn_fail_iter}"),
+          flush=True)
+    print(f"[verify] attn {'PASS' if attn_ok else 'FAIL'} "
+          f"max_abs={attn_max_abs:.3e} tol={attn_tol:.3e} "
+          f"pcc={attn_pcc:.6f}", flush=True)
+    overall = gdn_ok and attn_ok
+    print(f"[verify] overall={'PASS' if overall else 'FAIL'}", flush=True)
+    return wall, len(kernels), overall
+
+
+def _verify_gdn(torch, x_cpu, got):
+    # M3 v2 closed form: qkvzba all-ones + conv/l2norm/rms chain collapses
+    # each iter's output row to HIDDEN * silu(sum_x_iter). Tolerance mirrors
+    # M3 v2's measured BF16 pipeline noise floor; a 1e-3 bar is not
+    # reachable with 11 BF16 pack stages and must not be forced.
+    xf = x_cpu.float()
+    worst_max_abs = 0.0
+    worst_tol = 0.0
+    worst_pcc = 1.0
+    fail_iter = -1
+    pass_count = 0
+    converge_iter = -1
+    per_iter = []
+    for i in range(GDN_ITER):
+        row = i * 32
+        sum_x = xf[row].sum()
+        silu_sum = sum_x * torch.sigmoid(sum_x)
+        ref_val = m3.HIDDEN * silu_sum
+        ref = torch.full((m3.HIDDEN,), ref_val.item(),
+                         dtype=torch.float32)
+        g = got[row]
+        max_abs = (g - ref).abs().max().item()
+        pcc = (g @ ref / (g.norm() * ref.norm() + 1e-12)).item()
+        ref_scale = max(abs(ref_val.item()), 1.0)
+        tol = max(5e-2, 1.8e-2 * ref_scale)
+        iter_ok = max_abs < tol and pcc > 0.999
+        per_iter.append((iter_ok, max_abs, tol, pcc))
+        if max_abs > worst_max_abs:
+            worst_max_abs = max_abs
+        if tol > worst_tol:
+            worst_tol = tol
+        if pcc < worst_pcc:
+            worst_pcc = pcc
+        if iter_ok:
+            pass_count += 1
+        elif fail_iter < 0:
+            fail_iter = i
+    # Tail convergence: first iter after which all remaining iters PASS.
+    # Uninitialized s_recurrent L1 corrupts the recurrence until the
+    # decay driven h-write settles, so this makes that boundary visible.
+    for i in range(GDN_ITER):
+        if all(per_iter[k][0] for k in range(i, GDN_ITER)):
+            converge_iter = i
+            break
+    print(f"[verify] gdn per-iter pass={pass_count}/{GDN_ITER} "
+          f"converge_iter={converge_iter}", flush=True)
+    ok = fail_iter < 0
+    return ok, worst_max_abs, worst_pcc, worst_tol, fail_iter
+
+
+def _verify_attn(torch, attn_q_cpu, got):
+    # Passthrough selection: qk picks src 0..1 from Q, softmax 0..1 from S,
+    # pv t%2 from P, concat_heads t=0 only. Final tile 0 per iter is Q
+    # tile 0, so attn_out row block i == attn_q_cpu rows [i*Q_rate*32:
+    # i*Q_rate*32 + 32] of iter i.
+    ref = torch.empty(ATTN_ITER * 32, 32, dtype=torch.float32)
+    for i in range(ATTN_ITER):
+        base = i * Q_TILES_PER_ITER * 32
+        ref[i * 32:(i + 1) * 32] = attn_q_cpu[base:base + 32].float()
+    diff = (got - ref).abs()
+    max_abs = diff.max().item()
+    numer = (got * ref).sum().item()
+    denom = (got.norm() * ref.norm() + 1e-12).item()
+    pcc = numer / denom
+    # DST register retains BF16 values exactly, so pack cycles are lossless.
+    tol = 1e-6
+    ok = max_abs < tol and pcc > 0.9999
+    return ok, max_abs, pcc, tol
 
 
 def main():
@@ -684,11 +776,14 @@ def main():
 
     device = ttnn.open_device(device_id=0)
     try:
-        wall, n_kernels = _run(ttnn, torch, device, out_dir)
+        wall, n_kernels, overall = _run(ttnn, torch, device, out_dir)
     finally:
         ttnn.close_device(device)
     print(f"[done] launched {n_kernels} kernels, wall={wall:.3f}s "
-          f"(gdn_iter={GDN_ITER} attn_iter={ATTN_ITER})", flush=True)
+          f"(gdn_iter={GDN_ITER} attn_iter={ATTN_ITER}) "
+          f"verify={'PASS' if overall else 'FAIL'}", flush=True)
+    if not overall:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
