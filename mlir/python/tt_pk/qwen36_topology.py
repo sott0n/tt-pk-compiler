@@ -85,6 +85,8 @@ def attention_topology() -> Topology:
             TopologyNode("concat_heads", "hub", ("o",), ("attn",)),
             TopologyNode("writer", "tail", ("attn",), ()),
         ),
+        input_consumer="reader_q",
+        output_producer="concat_heads",
     )
 
 
