@@ -21,6 +21,28 @@ import sys
 import tempfile
 from dataclasses import replace
 
+# tt-metal does NOT clear L1 across close+open cycles, so a prior python
+# process's final L1 state (last iter's CB buffer contents, scratch slots,
+# stale SRCA/SRCB ping-pong memory, LLK state in reserved L1 bands) is
+# visible to our kernels on first launch after this process opens the
+# device. The compiler-emitted compute kernels assume cb_wait_front gates
+# visibility, which it does for the producer-written tile, but SRCA/SRCB
+# unpacker ping-pong buffers and the pack-side tiles have adjacent L1
+# regions that LLK init writes only once per kernel-launch -- their
+# residual bytes from the prior process bleed into iter-0's first matmul
+# result. Reset-to-clean L1 restores iter-0 to a deterministic PASS
+# regardless of what the previous launch left behind. The alternative
+# (tt-metal patch to zero L1 unconditionally on open_device) is out of
+# this repo's scope; TT_METAL_CLEAR_L1=1 is the documented knob that
+# flips that default on, and tt-metal already does the clear inside
+# RiscFirmwareInitializer::initialize_and_launch_firmware when the flag
+# is set. Setting it at module import ensures every open_device inside
+# this test (and any helper script that imports this module) inherits
+# the clean-L1 policy. Cost is one multicast L1 zero per open, which is
+# milliseconds and negligible against the ~3s wall this test already
+# spends on kernel compile/launch.
+os.environ.setdefault("TT_METAL_CLEAR_L1", "1")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
