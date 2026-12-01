@@ -273,10 +273,18 @@ def _place_state_buffers(
 _BF16_TILE_BYTES = 2112
 
 
+# PK invariant: resident L1 is the per-iter window — one ring's worth of
+# weight tiles, one layer's recurrent state, a few CB slots. iter_count
+# is the number of windows the host walks through at runtime, so it must
+# never enter this sum. If it did, scaling to 48-layer gdn + 16-layer
+# attn stacks would blow L1 at Topology growth instead of at the ring /
+# state sizing the strategy actually owns. _check_l1_budget keeps the
+# invariant by construction: none of the three loops uses max_iter.
 def _check_l1_budget(
     hardware: HardwareSpec, cbs: Tuple[CBLayout, ...],
     rings: Tuple[WeightRingLayout, ...],
     states: Tuple[StateBufferLayout, ...],
+    max_iter: int,
 ) -> None:
     per_core: Dict[Tuple[int, int], int] = {}
     for cb in cbs:
@@ -295,7 +303,9 @@ def _check_l1_budget(
     for core, used in per_core.items():
         if used > budget:
             raise StrategyError(
-                f"L1 over budget at {core}: {used} > {budget} bytes")
+                f"L1 over budget at {core}: {used} > {budget} bytes "
+                f"(max_iter={max_iter}; resident L1 is iter-independent, "
+                f"shrink ring/state tile_count or CB depth)")
 
 
 def _attach_back_channels(
@@ -337,9 +347,11 @@ def compute_strategy(
     sem_graph = _attach_back_channels(_derive_sem_graph(topology), cbs)
     rings = _place_weight_rings(problem, roles)
     states = _place_state_buffers(problem, roles)
-    _check_l1_budget(problem.hardware, cbs, rings, states)
+    iter_by_node = _node_iter_counts(topology)
+    max_iter = max((c for _, c in iter_by_node), default=topology.iter_count)
+    _check_l1_budget(problem.hardware, cbs, rings, states, max_iter)
     return Strategy(roles=roles, cbs=cbs, sem_graph=sem_graph,
                     weight_rings=rings, state_buffers=states,
                     mesh=problem.mesh, params=params,
                     iter_count=topology.iter_count,
-                    iter_count_by_node=_node_iter_counts(topology))
+                    iter_count_by_node=iter_by_node)

@@ -58,9 +58,16 @@ def generate(
         cpp_paths=tuple(cpp_paths))
 
 
+# The CT arg[0] = iters contract: the host sets ct_arg_val(0) to the
+# node's iter_count. Every kernel must bind that slot to `iters` with the
+# exact declaration below and drive its outer loop with it, so a per-node
+# iter_count rewrite on the host side flows to every slot without touching
+# the generated source.
+_CT_ARG_ITERS_DECL = (
+    "constexpr uint32_t iters = get_compile_time_arg_val(0);")
 _CPP_COMMON = (
     "void kernel_main()",
-    "get_compile_time_arg_val(0)",
+    _CT_ARG_ITERS_DECL,
     "for (uint32_t i = 0; i < iters; i++)",
 )
 _COMPUTE_GAP = ("// ===== Agent compute here =====", "// ===== end =====")
@@ -149,6 +156,15 @@ def _check_slot(
 
 def verify_structure(result: GenerationResult) -> None:
     role_by_node = {r.node: r.role for r in result.strategy.roles}
+    # Every generated kernel's ct_arg_val(0) is bound to that node's
+    # iter_count; the mapping must be complete so the host never has to
+    # fall back to Strategy.iter_count for a node the Topology meant to
+    # loop at its own rate.
+    iter_by_node = dict(result.strategy.iter_count_by_node)
+    missing_iter = [n for n in role_by_node if n not in iter_by_node]
+    if missing_iter:
+        raise VerifyError(
+            f"strategy.iter_count_by_node missing nodes: {missing_iter}")
     expected_total = sum(len(_EXPECTED_SLOTS[r.role])
                          for r in result.strategy.roles)
     if len(result.cpp_paths) != expected_total:
