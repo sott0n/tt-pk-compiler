@@ -22,7 +22,8 @@ from tt_pk.qwen36_topology import (attention_topology,
 
 
 def _run(name, topology, params, mesh=MeshSpec(),
-         weight_rings=None, state_buffers=None):
+         weight_rings=None, state_buffers=None,
+         expected_iter_count=None, expected_cpp_count=None):
     prob = qwen36_27b_problem()
     if weight_rings is None:
         weight_rings = (WeightRingSpec("w", stages=3, tile_count=16),)
@@ -33,7 +34,23 @@ def _run(name, topology, params, mesh=MeshSpec(),
     out = tempfile.mkdtemp(prefix=f"gen_{name}_")
     res = generate(prob, topology, params, out)
     verify_structure(res)
+    if expected_iter_count is not None:
+        if res.strategy.iter_count != expected_iter_count:
+            raise AssertionError(
+                f"{name}: strategy iter_count {res.strategy.iter_count} "
+                f"!= {expected_iter_count}")
+        with open(res.mlir_path) as f:
+            mlir = f.read()
+        needle = f"tt_pk.iter_count = {expected_iter_count}"
+        if needle not in mlir:
+            raise AssertionError(f"{name}: mlir missing {needle!r}")
+    if expected_cpp_count is not None:
+        if len(res.cpp_paths) != expected_cpp_count:
+            raise AssertionError(
+                f"{name}: cpp count {len(res.cpp_paths)} "
+                f"!= {expected_cpp_count}")
     print(f"[PASS] {name}: {len(res.cpp_paths)} cpp, "
+          f"iter_count={res.strategy.iter_count}, "
           f"out_dir={res.out_dir}")
 
 
@@ -69,98 +86,57 @@ def _gdn_states():
     )
 
 
-def _stacked_gdn_rings(n_layers):
-    out = []
-    for i in range(n_layers):
-        p = f"L{i}_"
-        for r in _gdn_rings():
-            out.append(WeightRingSpec(
-                name=p + r.name, stages=r.stages,
-                tile_count=r.tile_count, dtype=r.dtype,
-                nodes=tuple(p + x for x in r.nodes)))
-    return tuple(out)
-
-
-def _stacked_gdn_states(n_layers):
-    out = []
-    for i in range(n_layers):
-        p = f"L{i}_"
-        for s in _gdn_states():
-            out.append(StateBufferSpec(
-                name=p + s.name, tile_count=s.tile_count,
-                dtype=s.dtype,
-                nodes=tuple(p + x for x in s.nodes)))
-    return tuple(out)
-
-
-def _check_stack2_bridge(prob_name, topology, params, weight_rings,
-                         state_buffers):
-    prob = qwen36_27b_problem()
-    prob = replace(prob, mesh=MeshSpec(), weight_rings=weight_rings,
-                   state_buffers=state_buffers)
-    out = tempfile.mkdtemp(prefix=f"gen_{prob_name}_")
-    res = generate(prob, topology, params, out)
-    verify_structure(res)
-    bridge = "hidden_L0_L1"
-    sem_edges = [e for e in res.strategy.sem_graph if e.stream == bridge]
-    if not sem_edges:
-        raise AssertionError(f"{prob_name}: no sem edge for {bridge!r}")
-    e = sem_edges[0]
-    if (e.src, e.dst) != ("L0_o_proj", "L1_qkvzba_proj"):
-        raise AssertionError(
-            f"{prob_name}: bridge endpoints {(e.src, e.dst)} unexpected")
-    cbs = [c for c in res.strategy.cbs if c.name == bridge]
-    if not cbs:
-        raise AssertionError(f"{prob_name}: no CB for {bridge!r}")
-    by_path = {os.path.basename(p): p for p in res.cpp_paths}
-    prod = by_path["L0_o_proj_ncrisc.cpp"]
-    cons = by_path["L1_qkvzba_proj_brisc.cpp"]
-    with open(prod) as f:
-        prod_src = f.read()
-    with open(cons) as f:
-        cons_src = f.read()
-    for needle in (f"cb_{bridge}", f"noc_inline_dw_write({bridge}_sem",
-                   f"sem_{bridge}_back"):
-        if needle not in prod_src:
-            raise AssertionError(
-                f"{prob_name}: producer {prod} missing {needle!r}")
-    for needle in (f"cb_{bridge}", f"sem_{bridge}_in",
-                   f"noc_semaphore_wait_min(sem_{bridge}_in",
-                   f"cb_push_back(cb_{bridge}"):
-        if needle not in cons_src:
-            raise AssertionError(
-                f"{prob_name}: consumer {cons} missing {needle!r}")
-    print(f"[PASS] {prob_name}: bridge {bridge} at "
-          f"{e.src}->{e.dst}, sem_id={e.sem_id}, "
-          f"sem_back_id={e.sem_back_id}, ring_depth={e.ring_depth}")
-
-
 def main():
     _run("decoder_tp1", decoder_layer_topology(),
          StrategyParams(roles=RoleCount(worker=36)))
+    attn_cpp_single = None
+    gdn_cpp_single = None
     _run("attention_tp1", attention_topology(),
          StrategyParams(roles=RoleCount(streamer=4, worker=24, hub=4,
-                                       tail=4)))
+                                       tail=4)),
+         expected_iter_count=1)
     _run("attention_tp4", attention_topology(),
          StrategyParams(roles=RoleCount(streamer=16, worker=96, hub=4,
                                        tail=16)),
-         mesh=MeshSpec(tp_axis=4))
+         mesh=MeshSpec(tp_axis=4),
+         expected_iter_count=1)
     _run("gdn_tp1", gdn_topology(),
          StrategyParams(roles=RoleCount(streamer=1, worker=36, tail=1)),
-         weight_rings=_gdn_rings(), state_buffers=_gdn_states())
-    _run("gdn_stack2",
-         stacked_topology((gdn_topology(), gdn_topology()),
-                          name="qwen36.gdn_stack2"),
-         StrategyParams(roles=RoleCount(streamer=2, worker=72, tail=2)),
-         weight_rings=_stacked_gdn_rings(2),
-         state_buffers=_stacked_gdn_states(2))
-    _check_stack2_bridge(
-        "gdn_stack2_bridge",
-        stacked_topology((gdn_topology(), gdn_topology()),
-                         name="qwen36.gdn_stack2_bridge"),
-        StrategyParams(roles=RoleCount(streamer=2, worker=72, tail=2)),
-        weight_rings=_stacked_gdn_rings(2),
-        state_buffers=_stacked_gdn_states(2))
+         weight_rings=_gdn_rings(), state_buffers=_gdn_states(),
+         expected_iter_count=1)
+    # Record the per-topology cpp count from the single-layer runs to
+    # compare against the iter-count stacked variants below. One layer's
+    # kernel set must not grow when iter_count rises.
+    _gdn_single = generate(
+        replace(qwen36_27b_problem(), mesh=MeshSpec(),
+                weight_rings=_gdn_rings(),
+                state_buffers=_gdn_states()),
+        gdn_topology(),
+        StrategyParams(roles=RoleCount(streamer=1, worker=36, tail=1)),
+        tempfile.mkdtemp(prefix="gen_gdn_single_"))
+    gdn_cpp_single = len(_gdn_single.cpp_paths)
+    _attn_single = generate(
+        replace(qwen36_27b_problem(), mesh=MeshSpec(),
+                weight_rings=(WeightRingSpec("w", stages=3, tile_count=16),),
+                state_buffers=(StateBufferSpec("kv", tile_count=4),)),
+        attention_topology(),
+        StrategyParams(roles=RoleCount(streamer=4, worker=24, hub=4,
+                                       tail=4)),
+        tempfile.mkdtemp(prefix="gen_attn_single_"))
+    attn_cpp_single = len(_attn_single.cpp_paths)
+
+    _run("gdn_iter48",
+         stacked_topology(gdn_topology(), 48,
+                          name="qwen36.gdn_iter48"),
+         StrategyParams(roles=RoleCount(streamer=1, worker=36, tail=1)),
+         weight_rings=_gdn_rings(), state_buffers=_gdn_states(),
+         expected_iter_count=48, expected_cpp_count=gdn_cpp_single)
+    _run("attn_iter16",
+         stacked_topology(attention_topology(), 16,
+                          name="qwen36.attn_iter16"),
+         StrategyParams(roles=RoleCount(streamer=4, worker=24, hub=4,
+                                       tail=4)),
+         expected_iter_count=16, expected_cpp_count=attn_cpp_single)
     print("OK")
 
 
