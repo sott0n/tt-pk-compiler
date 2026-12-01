@@ -73,13 +73,20 @@ def attention_topology() -> Topology:
     #   tiles feed the HD_N=HD O outputs.
     hd = 4
     l = 2
+    # Producer-side tile_rates mirror the consumer's per-iter burst so
+    # _derive_sem_graph sees rate_in == rate_out on every attn edge; the
+    # sem protocol bumps once per pushed tile, and a lower producer rate
+    # deadlocks the downstream wait_min at (i+1)*rate_in.
     return Topology(
         name="qwen36.attention",
         nodes=(
-            TopologyNode("reader_q", "streamer", (), ("q",)),
+            TopologyNode("reader_q", "streamer", (), ("q",),
+                         tile_rates=(("q", hd),)),
             TopologyNode("reader_k", "streamer", (), ("k",),
+                         tile_rates=(("k", hd * l),),
                          output_cycle=(("k", 8),)),
             TopologyNode("reader_v", "streamer", (), ("v",),
+                         tile_rates=(("v", hd * l),),
                          output_cycle=(("v", 8),)),
             TopologyNode("qk", "worker", ("q", "k"), ("s",),
                          tile_rates=(("q", hd), ("k", hd * l),
@@ -89,7 +96,8 @@ def attention_topology() -> Topology:
             TopologyNode("pv", "worker", ("p", "v"), ("o",),
                          tile_rates=(("p", l), ("v", l * hd),
                                      ("o", hd))),
-            TopologyNode("concat_heads", "hub", ("o",), ("attn",)),
+            TopologyNode("concat_heads", "hub", ("o",), ("attn",),
+                         tile_rates=(("o", hd),)),
             TopologyNode("writer", "tail", ("attn",), ()),
         ),
         input_consumer="reader_q",

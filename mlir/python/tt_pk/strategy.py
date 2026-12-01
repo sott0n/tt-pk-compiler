@@ -206,11 +206,24 @@ def _derive_sem_graph(topology: Topology) -> Tuple[SemEdge, ...]:
             if src_name is None:
                 continue
             src_node = nodes_by_name[src_name]
+            tr_in = _tile_rate(node, stream)
+            tr_out = _tile_rate(src_node, stream)
+            # The push-model sem protocol bumps once per tile the
+            # producer writes and the consumer's compute BRISC waits for
+            # (i+1)*rate_in each iter. Asymmetric rates deadlock the
+            # wait_min (rate_out < rate_in) or overrun the ring
+            # (rate_out > rate_in), so the scaffold rejects any edge
+            # whose two sides disagree.
+            if tr_in != tr_out:
+                raise StrategyError(
+                    f"edge {stream!r} rate mismatch: "
+                    f"producer={src_name!r} rate_out={tr_out}, "
+                    f"consumer={node.name!r} rate_in={tr_in}")
             out.append(SemEdge(
                 src=src_name, dst=node.name, stream=stream,
                 sem_id=sem_id,
-                tile_rate_in=_tile_rate(node, stream),
-                tile_rate_out=_tile_rate(src_node, stream),
+                tile_rate_in=tr_in,
+                tile_rate_out=tr_out,
                 tile_cycle_out=_tile_cycle(src_node, stream)))
             sem_id += 1
     return tuple(out)
