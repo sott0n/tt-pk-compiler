@@ -12,13 +12,14 @@ from dataclasses import replace
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from tt_pk.generate import generate, verify_structure
+from tt_pk.generate import generate, verify_shared_state, verify_structure
 from tt_pk.params import RoleCount, StrategyParams
 from tt_pk.problem import MeshSpec, StateBufferSpec, WeightRingSpec
 from tt_pk.qwen36 import qwen36_27b_problem
 from tt_pk.qwen36_topology import (attention_topology,
                                    decoder_layer_topology, gdn_topology,
                                    qwen36_decode_topology,
+                                   qwen36_handoff,
                                    qwen36_prefill_topology,
                                    stacked_topology)
 from tt_pk.strategy import StrategyError, compute_strategy
@@ -190,6 +191,68 @@ def _run_prefill(name, seq_len, expected_gdn_cpp, expected_attn_cpp):
           f"seq_len={seq_len}, out_dir={res.out_dir}")
 
 
+def _run_handoff_scaffold(seq_len, gdn_iter, attn_iter):
+    pair = qwen36_handoff(seq_len=seq_len, gdn_iter=gdn_iter,
+                          attn_iter=attn_iter)
+    params = StrategyParams(
+        roles=RoleCount(streamer=4, worker=36, hub=4, tail=4))
+    prob = replace(qwen36_27b_problem(), mesh=MeshSpec(),
+                   weight_rings=_gdn_rings(),
+                   state_buffers=pair.shared_states + _gdn_states())
+    out_pre = tempfile.mkdtemp(prefix="gen_handoff_pre_")
+    out_dec = tempfile.mkdtemp(prefix="gen_handoff_dec_")
+    pre_res = generate(prob, pair.prefill, params, out_pre)
+    verify_structure(pre_res)
+    dec_res = generate(prob, pair.decode, params, out_dec)
+    verify_structure(dec_res)
+    verify_shared_state(pre_res, dec_res)
+    expected_ids = {"qwen36.kv_cache", "qwen36.recurrent_s"}
+    for res in (pre_res, dec_res):
+        with open(res.mlir_path) as f:
+            mlir = f.read()
+        for key in expected_ids:
+            needle = f'shared_identity = "{key}"'
+            if needle not in mlir:
+                raise AssertionError(
+                    f"handoff_scaffold: {res.mlir_path} missing {needle!r}")
+    print(f"[PASS] handoff_scaffold: seq_len={seq_len} gdn_iter={gdn_iter} "
+          f"attn_iter={attn_iter}, identities={sorted(expected_ids)}, "
+          f"pre={pre_res.out_dir} dec={dec_res.out_dir}")
+
+
+def _run_handoff_identity_mismatch():
+    # Drop one shared identity on the decode side and confirm
+    # verify_shared_state() rejects the pair. Guards against a silent
+    # regression where the handshake check devolves into a no-op.
+    pair = qwen36_handoff(seq_len=128, gdn_iter=48, attn_iter=16)
+    params = StrategyParams(
+        roles=RoleCount(streamer=4, worker=36, hub=4, tail=4))
+    prob_pre = replace(qwen36_27b_problem(), mesh=MeshSpec(),
+                       weight_rings=_gdn_rings(),
+                       state_buffers=pair.shared_states + _gdn_states())
+    partial = tuple(s for s in pair.shared_states
+                    if s.shared_identity != "qwen36.kv_cache")
+    prob_dec = replace(qwen36_27b_problem(), mesh=MeshSpec(),
+                       weight_rings=_gdn_rings(),
+                       state_buffers=partial + _gdn_states())
+    pre_res = generate(prob_pre, pair.prefill, params,
+                       tempfile.mkdtemp(prefix="gen_handoff_pre_mm_"))
+    dec_res = generate(prob_dec, pair.decode, params,
+                       tempfile.mkdtemp(prefix="gen_handoff_dec_mm_"))
+    from tt_pk.generate import VerifyError
+    try:
+        verify_shared_state(pre_res, dec_res)
+    except VerifyError as e:
+        if "qwen36.kv_cache" not in str(e):
+            raise AssertionError(
+                f"identity_mismatch: unexpected VerifyError: {e}")
+        print("[PASS] handoff_identity_mismatch: "
+              "VerifyError raised for dropped kv_cache identity")
+        return
+    raise AssertionError(
+        "handoff_identity_mismatch: expected VerifyError, got none")
+
+
 def _run_l1_overflow():
     # A 384-tile ring at bf16 (810 KiB) plus the default qkvzba 32-tile
     # and the CBs lands past the 1.5 MiB budget on qkvzba_proj; max_iter
@@ -275,6 +338,8 @@ def main():
     _run_prefill("qwen36_prefill_scaffold", seq_len=128,
                  expected_gdn_cpp=gdn_cpp_single,
                  expected_attn_cpp=attn_cpp_single)
+    _run_handoff_scaffold(seq_len=128, gdn_iter=48, attn_iter=16)
+    _run_handoff_identity_mismatch()
     _run_l1_overflow()
     print("OK")
 

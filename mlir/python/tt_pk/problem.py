@@ -130,6 +130,14 @@ class StateBufferSpec:
     # it only to the listed nodes' cores, keeping per-node resident state
     # (recurrent S, conv state) off cores that never read it.
     nodes: Tuple[str, ...] = ()
+    # Handshake key the host uses to tie this spec to the identical spec
+    # in another phase's Strategy: prefill writes and decode reads one
+    # DRAM-backed KV / recurrent region through that one key. Empty means
+    # phase-local workspace; a non-empty string is a cross-phase identity
+    # that verify_shared_state() cross-checks across two Strategies. The
+    # DRAM allocation and the phase-boundary sync stay on the host; the
+    # compiler only records the identity contract.
+    shared_identity: str = ""
 
 
 @dataclass(frozen=True)

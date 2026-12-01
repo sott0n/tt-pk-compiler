@@ -10,6 +10,8 @@ layout (v2) and § Parametric inputs.
 from dataclasses import dataclass, field
 from typing import Tuple
 
+from .problem import StateBufferSpec
+
 
 HIDDEN = 4096
 HEAD_DIM = 128
@@ -221,6 +223,46 @@ def qwen36_prefill_topology(
         input_consumer=gdn.input_consumer,
         output_producer=attn.output_producer,
     )
+
+
+# Prefill writes and decode reads the same DRAM-backed region through one
+# shared_identity key per state. qwen36 carries two cross-phase caches:
+# the GQA K/V cache the attention cluster consumes, and the recurrent S
+# the GDN delta rule accumulates. Both specs here are the handshake
+# records — DRAM placement and the phase-boundary sync stay on the host.
+# Tile counts are per-slot and iter-independent (the PK invariant); the
+# host sizes the DRAM region to tile_count * ring_depth as usual.
+_HANDOFF_STATES: Tuple[StateBufferSpec, ...] = (
+    StateBufferSpec(
+        name="kv_cache", tile_count=16, nodes=("qk", "pv"),
+        shared_identity="qwen36.kv_cache"),
+    StateBufferSpec(
+        name="recurrent_s", tile_count=8, nodes=("delta_rule",),
+        shared_identity="qwen36.recurrent_s"),
+)
+
+
+@dataclass(frozen=True)
+class HandoffPair:
+    prefill: "Topology"
+    decode: "Topology"
+    # One tuple shared by the two phase problems, by identity: both
+    # Strategies must reference specs with the same (name, tile_count,
+    # dtype, shared_identity). verify_shared_state() cross-checks that.
+    shared_states: Tuple[StateBufferSpec, ...]
+
+
+def qwen36_handoff(
+    seq_len: int, gdn_iter: int, attn_iter: int,
+    name_prefix: str = "qwen36",
+) -> HandoffPair:
+    prefill = qwen36_prefill_topology(
+        seq_len=seq_len, name=f"{name_prefix}.prefill_mixed")
+    decode = qwen36_decode_topology(
+        gdn_iter=gdn_iter, attn_iter=attn_iter,
+        name=f"{name_prefix}.decode_mixed")
+    return HandoffPair(
+        prefill=prefill, decode=decode, shared_states=_HANDOFF_STATES)
 
 
 def gdn_topology() -> Topology:

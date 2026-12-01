@@ -50,6 +50,7 @@ def _fmt_ring(w: WeightRingLayout) -> str:
 def _fmt_state(s: StateBufferLayout) -> str:
     return (f'#tt_pk.state<name = "{s.spec.name}", '
             f'tile_count = {s.spec.tile_count}, dtype = "{s.spec.dtype}", '
+            f'shared_identity = "{s.spec.shared_identity}", '
             f'cores = {_fmt_cores(s.cores)}>')
 
 

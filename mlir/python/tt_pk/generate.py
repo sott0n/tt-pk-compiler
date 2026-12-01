@@ -215,3 +215,46 @@ def verify_structure(result: GenerationResult) -> None:
                  "tt_pk.state_buffers"):
         if attr not in mlir:
             raise VerifyError(f"{result.mlir_path}: missing {attr}")
+
+
+def verify_shared_state(
+    prefill: GenerationResult, decode: GenerationResult,
+) -> None:
+    # The cross-phase handoff contract: every state buffer with a
+    # non-empty shared_identity must appear in both phases with the same
+    # (name, tile_count, dtype). Cores and nodes may differ since the two
+    # phases map the same identity onto their own role grids; the DRAM
+    # allocation is one region the host hands to both kernels.
+    def _by_identity(res: GenerationResult):
+        out = {}
+        for s in res.strategy.state_buffers:
+            key = s.spec.shared_identity
+            if not key:
+                continue
+            if key in out:
+                raise VerifyError(
+                    f"{res.mlir_path}: duplicate shared_identity {key!r}")
+            out[key] = (s.spec.name, s.spec.tile_count, s.spec.dtype)
+        return out
+
+    pre = _by_identity(prefill)
+    dec = _by_identity(decode)
+    if not pre and not dec:
+        raise VerifyError(
+            "verify_shared_state: no shared_identity state_buffers on "
+            "either phase; nothing to hand off")
+    missing_in_decode = set(pre) - set(dec)
+    if missing_in_decode:
+        raise VerifyError(
+            f"verify_shared_state: identities {sorted(missing_in_decode)} "
+            f"declared by prefill but absent from decode")
+    missing_in_prefill = set(dec) - set(pre)
+    if missing_in_prefill:
+        raise VerifyError(
+            f"verify_shared_state: identities {sorted(missing_in_prefill)} "
+            f"declared by decode but absent from prefill")
+    for key in pre:
+        if pre[key] != dec[key]:
+            raise VerifyError(
+                f"verify_shared_state: identity {key!r} mismatch "
+                f"prefill={pre[key]} decode={dec[key]}")
