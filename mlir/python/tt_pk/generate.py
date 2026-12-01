@@ -71,6 +71,14 @@ _CPP_COMMON = (
     "for (uint32_t i = 0; i < iters; i++)",
 )
 _COMPUTE_GAP = ("// ===== Agent compute here =====", "// ===== end =====")
+# Iter-0 DST zero-init prologue: a tile_regs_acquire/release pair gated on
+# i==0. Release ZEROACCs DST, so iter 0's matmul_tiles starts at zero
+# independent of boot-time ex_zeroacc timing.
+_DST_ZERO_PROLOGUE = (
+    "if (i == 0) {",
+    "tile_regs_acquire();",
+    "tile_regs_release();",
+)
 
 # Must match _ROLE_SLOTS in cpp_template.
 _EXPECTED_SLOTS = {
@@ -95,6 +103,11 @@ def _check_slot(
             if needle not in src:
                 raise VerifyError(
                     f"{cpp_path}: missing compute gap {needle!r}")
+        for needle in _DST_ZERO_PROLOGUE:
+            if needle not in src:
+                raise VerifyError(
+                    f"{cpp_path}: missing DST zero-init prologue "
+                    f"{needle!r}")
         if "noc_async" in src or "noc_semaphore_inc" in src:
             raise VerifyError(
                 f"{cpp_path}: COMPUTE slot must not call NOC")
