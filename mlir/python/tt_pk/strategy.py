@@ -89,6 +89,11 @@ class Strategy:
     # ring and state buffer slots; the compiler never materialises the
     # outer loop.
     iter_count: int = 1
+    # Per-node iter_count for Topologies that mix nodes looping at
+    # different rates (gdn_iter + attn_iter in one Strategy). Node names
+    # not listed here fall back to `iter_count`; the host reads this to
+    # pick the right ct_arg 0 value per kernel.
+    iter_count_by_node: Tuple[Tuple[str, int], ...] = ()
 
 
 class StrategyError(ValueError):
@@ -310,6 +315,20 @@ def _attach_back_channels(
     return tuple(out)
 
 
+def _node_iter_counts(
+    topology: Topology,
+) -> Tuple[Tuple[str, int], ...]:
+    # Resolve each node's effective iter_count. A node with its own
+    # iter_count overrides the enclosing Topology.iter_count; 0 means
+    # "use the Topology default". Carried on Strategy so the host can
+    # pick ct_arg 0 per kernel.
+    default = topology.iter_count
+    return tuple(
+        (n.name, n.iter_count if n.iter_count > 0 else default)
+        for n in topology.nodes
+    )
+
+
 def compute_strategy(
     problem: AnalysisProblem, topology: Topology, params: StrategyParams,
 ) -> Strategy:
@@ -322,4 +341,5 @@ def compute_strategy(
     return Strategy(roles=roles, cbs=cbs, sem_graph=sem_graph,
                     weight_rings=rings, state_buffers=states,
                     mesh=problem.mesh, params=params,
-                    iter_count=topology.iter_count)
+                    iter_count=topology.iter_count,
+                    iter_count_by_node=_node_iter_counts(topology))

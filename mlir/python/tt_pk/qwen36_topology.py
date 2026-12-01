@@ -37,6 +37,11 @@ class TopologyNode:
     # Lets reader_k read eight kv-head tiles and reuse them four times
     # for GQA without changing the iter count.
     output_cycle: Tuple[Tuple[str, int], ...] = ()
+    # Per-node iter_count override. 0 means "use the enclosing
+    # Topology.iter_count". Lets one Topology mix nodes that loop at
+    # different rates, as a decode layer that runs 48 gdn nodes and 16
+    # attn nodes against the same core pool.
+    iter_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -128,6 +133,62 @@ def stacked_topology(
 # the Agent compute body), z into rms_norm_gated as the output gate.
 # delta_rule holds the persistent [B, H, K, V] recurrent state and the
 # A_log parameter; convs carry per-stream state and bias.
+def _rename_streams(topology: Topology, prefix: str) -> Topology:
+    # Rewrites every produces / consumes / tile_rates / output_cycle
+    # entry to `<prefix>_<stream>`. Keeps node names and iter_count as
+    # they are. Lets qwen36_decode_topology merge two sub-topologies
+    # whose stream names collide (attn and gdn both use q / k / v / o).
+    def rn(s: str) -> str:
+        return f"{prefix}_{s}"
+    new_nodes = []
+    for node in topology.nodes:
+        new_nodes.append(TopologyNode(
+            name=node.name,
+            role=node.role,
+            consumes=tuple(rn(s) for s in node.consumes),
+            produces=tuple(rn(s) for s in node.produces),
+            tile_rates=tuple((rn(s), r) for s, r in node.tile_rates),
+            output_cycle=tuple((rn(s), c) for s, c in node.output_cycle),
+            iter_count=node.iter_count,
+        ))
+    return Topology(
+        name=topology.name,
+        nodes=tuple(new_nodes),
+        input_consumer=topology.input_consumer,
+        output_producer=topology.output_producer,
+        iter_count=topology.iter_count,
+    )
+
+
+# One generate() invocation that lands one gdn layer plus one attention
+# layer against the same core pool, each node carrying its own layer
+# count. The compiler emits one gdn kernel set (29 cpp) and one attn
+# kernel set (16 cpp); the host replays each set gdn_iter / attn_iter
+# times against its weight ring, matching the 48 gdn + 16 attn decode
+# stack Qwen3.6 runs. Attn streams are prefixed so they do not alias
+# gdn streams (q / k / v / o collide). Node iter_count is per node, so
+# the enclosing Topology.iter_count is left at 0.
+def qwen36_decode_topology(
+    gdn_iter: int, attn_iter: int,
+    name: str = "qwen36.decode_mixed",
+) -> Topology:
+    if gdn_iter < 1 or attn_iter < 1:
+        raise ValueError(
+            f"qwen36_decode_topology: iter counts must be >= 1, got "
+            f"gdn_iter={gdn_iter}, attn_iter={attn_iter}")
+    from dataclasses import replace
+    gdn = gdn_topology()
+    attn = _rename_streams(attention_topology(), "attn")
+    gdn_nodes = tuple(replace(n, iter_count=gdn_iter) for n in gdn.nodes)
+    attn_nodes = tuple(replace(n, iter_count=attn_iter) for n in attn.nodes)
+    return Topology(
+        name=name,
+        nodes=gdn_nodes + attn_nodes,
+        input_consumer=gdn.input_consumer,
+        output_producer=attn.output_producer,
+    )
+
+
 def gdn_topology() -> Topology:
     return Topology(
         name="qwen36.gdn",
