@@ -20,6 +20,7 @@ from tt_pk.qwen36_topology import (attention_topology,
                                    decoder_layer_topology, gdn_topology,
                                    qwen36_decode_topology,
                                    stacked_topology)
+from tt_pk.strategy import StrategyError, compute_strategy
 
 
 def _run(name, topology, params, mesh=MeshSpec(),
@@ -135,10 +136,45 @@ def _run_mixed(name, gdn_iter, attn_iter,
         needle = f'node = "{n}", iter_count = {attn_iter}'
         if needle not in mlir:
             raise AssertionError(f"{name}: mlir missing {needle!r}")
+    ct_decl = "constexpr uint32_t iters = get_compile_time_arg_val(0);"
+    for p in res.cpp_paths:
+        with open(p) as f:
+            src = f.read()
+        if ct_decl not in src:
+            raise AssertionError(
+                f"{name}: {p} missing CT arg[0] = iters declaration")
     print(f"[PASS] {name}: {len(res.cpp_paths)} cpp "
           f"(gdn {expected_gdn_cpp} iter={gdn_iter} + "
           f"attn {expected_attn_cpp} iter={attn_iter}), "
           f"out_dir={res.out_dir}")
+
+
+def _run_l1_overflow():
+    # A 384-tile ring at bf16 (810 KiB) plus the default qkvzba 32-tile
+    # and the CBs lands past the 1.5 MiB budget on qkvzba_proj; max_iter
+    # must not enter the sum. _check_l1_budget raises StrategyError on
+    # first overflow.
+    topology = qwen36_decode_topology(gdn_iter=48, attn_iter=16,
+                                      name="qwen36.l1_overflow")
+    params = StrategyParams(
+        roles=RoleCount(streamer=4, worker=36, hub=4, tail=4))
+    big = WeightRingSpec("w_qkvzba_big", stages=3, tile_count=800,
+                         nodes=("qkvzba_proj",))
+    prob = replace(qwen36_27b_problem(), mesh=MeshSpec(),
+                   weight_rings=(big,) + _gdn_rings()[1:],
+                   state_buffers=_gdn_states())
+    try:
+        compute_strategy(prob, topology, params)
+    except StrategyError as e:
+        if "L1 over budget" not in str(e):
+            raise AssertionError(
+                f"l1_overflow: unexpected StrategyError: {e}")
+        if "max_iter=48" not in str(e):
+            raise AssertionError(
+                f"l1_overflow: StrategyError missing max_iter context: {e}")
+        print("[PASS] l1_overflow: StrategyError raised with max_iter=48")
+        return
+    raise AssertionError("l1_overflow: expected StrategyError, got none")
 
 
 def main():
@@ -195,6 +231,7 @@ def main():
     _run_mixed("qwen36_decode_48_16", gdn_iter=48, attn_iter=16,
                expected_gdn_cpp=gdn_cpp_single,
                expected_attn_cpp=attn_cpp_single)
+    _run_l1_overflow()
     print("OK")
 
 
