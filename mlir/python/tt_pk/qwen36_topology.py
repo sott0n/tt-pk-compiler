@@ -43,10 +43,9 @@ class TopologyNode:
 class Topology:
     name: str
     nodes: Tuple[TopologyNode, ...] = field(default_factory=tuple)
-    # Boundary hooks for stacked_topology. input_consumer is the local
-    # node that absorbs the hidden stream the prior layer emits above
-    # it; output_producer is the symmetric exit. Both empty means the
-    # topology cannot be stacked (attention/decoder stay stand-alone).
+    # Hooks for future inter-topology bridges. Left on the type because a
+    # later pass may chain two kinds of layer (gdn then attention) in one
+    # program; iter-count stacking does not use them.
     input_consumer: str = ""
     output_producer: str = ""
     # Layer-level loop count. One Topology describes one kind of layer;
@@ -103,52 +102,20 @@ def decoder_layer_topology() -> Topology:
     )
 
 
-# strategy.py keys roles, CBs, and sem edges by node and stream name
-# only, so flattening two layers with shared names would alias them onto
-# the same cores. Prefix each layer to keep them disjoint. A boundary
-# stream "hidden_L{i}_L{i+1}" sits outside the prefix scheme: each
-# layer's output_producer gains it on produces, and the next layer's
-# input_consumer gains it on consumes, so sem_graph derivation picks up
-# one CB + sem pair per boundary unchanged.
+# A stacked topology is one kind of layer whose kernel set is replayed
+# iter_count times at runtime. The compiler emits one layer's kernels;
+# the host (or Agent) advances the weight ring / state slot each iter.
+# BH p150 has 108 Tensix cores; a GDN layer alone uses ~11 nodes, so
+# physical N-layer expansion exhausts the pool past N=9. One set of
+# kernels + runtime iter mirrors Persistent Kernel semantics.
 def stacked_topology(
-    layers: Tuple[Topology, ...], name: str
+    layer: Topology, iter_count: int, name: str
 ) -> Topology:
-    if not layers:
-        raise ValueError("stacked_topology: need at least one layer")
-    bridges = []
-    for i in range(len(layers) - 1):
-        prev = layers[i]
-        nxt = layers[i + 1]
-        if not prev.output_producer or not nxt.input_consumer:
-            raise ValueError(
-                f"stacked_topology: boundary {i}->{i + 1} missing hook "
-                f"(layer {i}.output_producer={prev.output_producer!r}, "
-                f"layer {i + 1}.input_consumer={nxt.input_consumer!r})")
-        bridges.append(
-            (i, prev.output_producer, nxt.input_consumer,
-             f"hidden_L{i}_L{i + 1}"))
-    extra_produces: dict = {}
-    extra_consumes: dict = {}
-    for (i, prod, cons, stream) in bridges:
-        extra_produces.setdefault((i, prod), []).append(stream)
-        extra_consumes.setdefault((i + 1, cons), []).append(stream)
-    nodes: list = []
-    for i, layer in enumerate(layers):
-        prefix = f"L{i}_"
-        for node in layer.nodes:
-            ep = tuple(extra_produces.get((i, node.name), ()))
-            ec = tuple(extra_consumes.get((i, node.name), ()))
-            nodes.append(TopologyNode(
-                name=prefix + node.name,
-                role=node.role,
-                consumes=tuple(prefix + s for s in node.consumes) + ec,
-                produces=tuple(prefix + s for s in node.produces) + ep,
-                tile_rates=tuple(
-                    (prefix + s, r) for s, r in node.tile_rates),
-                output_cycle=tuple(
-                    (prefix + s, c) for s, c in node.output_cycle),
-            ))
-    return Topology(name=name, nodes=tuple(nodes))
+    if iter_count < 1:
+        raise ValueError(
+            f"stacked_topology: iter_count must be >= 1, got {iter_count}")
+    from dataclasses import replace
+    return replace(layer, name=name, iter_count=iter_count)
 
 
 # GDN (Gated DeltaNet) decode-time topology, matching torch
