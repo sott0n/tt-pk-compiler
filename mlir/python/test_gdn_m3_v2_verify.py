@@ -284,38 +284,42 @@ NODE_INPUT_EDGES = {
 }
 
 
-SEM_OWNER = {
-    SEM_X_NORM: "qkvzba_proj",
-    SEM_Q: "q_conv",
-    SEM_K: "k_conv",
-    SEM_V: "v_conv",
-    SEM_Q_C: "l2norm_q",
-    SEM_K_C: "l2norm_k",
-    SEM_Q_N: "delta_rule",
-    SEM_K_N: "delta_rule",
-    SEM_V_C: "delta_rule",
-    SEM_BETA_PRE: "delta_rule",
-    SEM_A_PRE: "delta_rule",
-    SEM_O: "rms_norm_gated",
-    SEM_Z: "rms_norm_gated",
-    SEM_O_NORM: "o_proj",
-    SEM_GDN_OUT: "gdn_writer",
-    SEM_X_NORM_BACK: "x_norm_reader",
-    SEM_Q_BACK: "qkvzba_proj",
-    SEM_K_BACK: "qkvzba_proj",
-    SEM_V_BACK: "qkvzba_proj",
-    SEM_Q_C_BACK: "q_conv",
-    SEM_K_C_BACK: "k_conv",
-    SEM_Q_N_BACK: "l2norm_q",
-    SEM_K_N_BACK: "l2norm_k",
-    SEM_V_C_BACK: "v_conv",
-    SEM_BETA_PRE_BACK: "qkvzba_proj",
-    SEM_A_PRE_BACK: "qkvzba_proj",
-    SEM_O_BACK: "delta_rule",
-    SEM_Z_BACK: "qkvzba_proj",
-    SEM_O_NORM_BACK: "rms_norm_gated",
-    SEM_GDN_OUT_BACK: "o_proj",
-}
+# List, not dict: sem_ids are per-owner-core local, so the same int (eg 0)
+# recurs across different owners. A dict keyed on sem_id alone collapses
+# those pairs and silently skips SemaphoreDescriptor creation for the
+# undeclared ones, which then read prior-process L1.
+SEM_OWNER = [
+    (SEM_X_NORM, "qkvzba_proj"),
+    (SEM_Q, "q_conv"),
+    (SEM_K, "k_conv"),
+    (SEM_V, "v_conv"),
+    (SEM_Q_C, "l2norm_q"),
+    (SEM_K_C, "l2norm_k"),
+    (SEM_Q_N, "delta_rule"),
+    (SEM_K_N, "delta_rule"),
+    (SEM_V_C, "delta_rule"),
+    (SEM_BETA_PRE, "delta_rule"),
+    (SEM_A_PRE, "delta_rule"),
+    (SEM_O, "rms_norm_gated"),
+    (SEM_Z, "rms_norm_gated"),
+    (SEM_O_NORM, "o_proj"),
+    (SEM_GDN_OUT, "gdn_writer"),
+    (SEM_X_NORM_BACK, "x_norm_reader"),
+    (SEM_Q_BACK, "qkvzba_proj"),
+    (SEM_K_BACK, "qkvzba_proj"),
+    (SEM_V_BACK, "qkvzba_proj"),
+    (SEM_Q_C_BACK, "q_conv"),
+    (SEM_K_C_BACK, "k_conv"),
+    (SEM_Q_N_BACK, "l2norm_q"),
+    (SEM_K_N_BACK, "l2norm_k"),
+    (SEM_V_C_BACK, "v_conv"),
+    (SEM_BETA_PRE_BACK, "qkvzba_proj"),
+    (SEM_A_PRE_BACK, "qkvzba_proj"),
+    (SEM_O_BACK, "delta_rule"),
+    (SEM_Z_BACK, "qkvzba_proj"),
+    (SEM_O_NORM_BACK, "rms_norm_gated"),
+    (SEM_GDN_OUT_BACK, "o_proj"),
+]
 
 
 def _node_coord(name):
@@ -1025,7 +1029,7 @@ def _make_cbs(ttnn_mod, L1_BASE):
 def _make_sems(ttnn_mod):
     """Group (owner, local_id) pairs; one SemaphoreDescriptor per pair."""
     by_owner = {}
-    for sid, owner in SEM_OWNER.items():
+    for sid, owner in SEM_OWNER:
         by_owner.setdefault(owner, set()).add(sid)
     sems = []
     for owner, ids in by_owner.items():

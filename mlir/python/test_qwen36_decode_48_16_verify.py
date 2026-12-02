@@ -352,7 +352,7 @@ def _node_coord(node):
 def _make_sems(ttnn_mod):
     sems = []
     gdn_by_owner = {}
-    for sid, owner in m3.SEM_OWNER.items():
+    for sid, owner in m3.SEM_OWNER:
         gdn_by_owner.setdefault(owner, set()).add(sid)
     for owner, ids in gdn_by_owner.items():
         crs = _core_set(ttnn_mod, owner)
