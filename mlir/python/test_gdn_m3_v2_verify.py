@@ -13,19 +13,6 @@ import os
 import sys
 import tempfile
 
-# tt-metal does NOT clear L1 across close+open cycles, so a prior python
-# process's final L1 state (last iter's CB buffer contents, scratch slots,
-# stale SRCA/SRCB ping-pong memory, LLK state in reserved L1 bands) is
-# visible to our kernels on first launch after this process opens the
-# device. Iter-0's chain output is corrupted into deterministic-wrong
-# broadcasts (eg 9.0 instead of -2.31) on every 2nd+ process launch
-# between tt-smi resets. TT_METAL_CLEAR_L1=1 asks
-# RiscFirmwareInitializer::initialize_and_launch_firmware to zero L1
-# on each open_device; that restores iter-0 bit-exact across any number
-# of close+open cycles. Set here before `import ttnn` so the open inside
-# main() picks it up. Cost is one multicast L1 zero per open (~ms).
-os.environ.setdefault("TT_METAL_CLEAR_L1", "1")
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
