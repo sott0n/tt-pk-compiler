@@ -7,11 +7,11 @@ come from Qwen3.6-27B's public config. See mlir/INTERFACE.md § Module
 layout (v2) and § Parametric inputs.
 """
 
-from dataclasses import dataclass, field
-from typing import Tuple
+from dataclasses import dataclass, field, replace
+from typing import List, Tuple
 
 from .problem import StateBufferSpec
-from .qwen36_config import QWEN36_TOY
+from .qwen36_config import QWEN36_TOY, Qwen36Config
 
 
 # Backward-compat module constants. New code should accept a
@@ -66,44 +66,58 @@ class Topology:
     iter_count: int = 1
 
 
-def attention_topology() -> Topology:
+# Attention weight readers. Node names carry the "attn_" prefix so they
+# never collide with GDN weight readers once _rename_streams prefixes
+# streams (which does not rename nodes).
+_ATTN_WEIGHT_READERS: Tuple[Tuple[str, str, str], ...] = (
+    # reader_node, stream, target_worker
+    ("attn_w_qkv_reader", "w_qkv", "qk"),
+    ("attn_w_o_reader", "w_o", "concat_heads"),
+)
+
+
+def attention_topology(
+    config: Qwen36Config = QWEN36_TOY,
+    include_weight_readers: bool = False,
+) -> Topology:
     # hd: contraction width per S output tile along the head dim (Q @
-    #   K^T, four Q and four K tiles per S tile).
+    #   K^T, hd Q and hd K tiles per S tile). 4 for QWEN36_TOY (HD=128),
+    #   8 for QWEN36_27B (HD=256).
     # l: S/P row width softmax reduces over, and the P contraction
-    #   width per O tile (P @ V, two P and two V tiles per O tile).
-    # One qk / softmax / pv iter is one head: it emits L S, L P or HD_N
-    #   O tiles. The K and V reads per iter cover every output along the
-    #   N axis — eight K tiles (L × HD) feed the L S outputs, eight V
-    #   tiles feed the HD_N=HD O outputs.
-    hd = 4
-    l = 2
+    #   width per O tile (P @ V, l P and l V tiles per O tile). Derived
+    #   from ROT (rotary dim), 2 for both TOY (ROT=64) and 27B (ROT=64).
+    hd = config.head_dim // 32
+    l = config.rot_dim // 32
     # Producer-side tile_rates mirror the consumer's per-iter burst so
     # _derive_sem_graph sees rate_in == rate_out on every attn edge; the
     # sem protocol bumps once per pushed tile, and a lower producer rate
     # deadlocks the downstream wait_min at (i+1)*rate_in.
+    nodes: List[TopologyNode] = [
+        TopologyNode("reader_q", "streamer", (), ("q",),
+                     tile_rates=(("q", hd),)),
+        TopologyNode("reader_k", "streamer", (), ("k",),
+                     tile_rates=(("k", hd * l),),
+                     output_cycle=(("k", 8),)),
+        TopologyNode("reader_v", "streamer", (), ("v",),
+                     tile_rates=(("v", hd * l),),
+                     output_cycle=(("v", 8),)),
+        TopologyNode("qk", "worker", ("q", "k"), ("s",),
+                     tile_rates=(("q", hd), ("k", hd * l),
+                                 ("s", l))),
+        TopologyNode("softmax", "worker", ("s",), ("p",),
+                     tile_rates=(("s", l), ("p", l))),
+        TopologyNode("pv", "worker", ("p", "v"), ("o",),
+                     tile_rates=(("p", l), ("v", l * hd),
+                                 ("o", hd))),
+        TopologyNode("concat_heads", "hub", ("o",), ("attn",),
+                     tile_rates=(("o", hd),)),
+        TopologyNode("writer", "tail", ("attn",), ()),
+    ]
+    if include_weight_readers:
+        nodes = _attach_weight_readers(nodes, _ATTN_WEIGHT_READERS)
     return Topology(
         name="qwen36.attention",
-        nodes=(
-            TopologyNode("reader_q", "streamer", (), ("q",),
-                         tile_rates=(("q", hd),)),
-            TopologyNode("reader_k", "streamer", (), ("k",),
-                         tile_rates=(("k", hd * l),),
-                         output_cycle=(("k", 8),)),
-            TopologyNode("reader_v", "streamer", (), ("v",),
-                         tile_rates=(("v", hd * l),),
-                         output_cycle=(("v", 8),)),
-            TopologyNode("qk", "worker", ("q", "k"), ("s",),
-                         tile_rates=(("q", hd), ("k", hd * l),
-                                     ("s", l))),
-            TopologyNode("softmax", "worker", ("s",), ("p",),
-                         tile_rates=(("s", l), ("p", l))),
-            TopologyNode("pv", "worker", ("p", "v"), ("o",),
-                         tile_rates=(("p", l), ("v", l * hd),
-                                     ("o", hd))),
-            TopologyNode("concat_heads", "hub", ("o",), ("attn",),
-                         tile_rates=(("o", hd),)),
-            TopologyNode("writer", "tail", ("attn",), ()),
-        ),
+        nodes=tuple(nodes),
         input_consumer="reader_q",
         output_producer="concat_heads",
     )
@@ -135,7 +149,6 @@ def stacked_topology(
     if iter_count < 1:
         raise ValueError(
             f"stacked_topology: iter_count must be >= 1, got {iter_count}")
-    from dataclasses import replace
     return replace(layer, name=name, iter_count=iter_count)
 
 
@@ -185,19 +198,36 @@ def _rename_streams(topology: Topology, prefix: str) -> Topology:
 def qwen36_decode_topology(
     gdn_iter: int, attn_iter: int,
     name: str = "qwen36.decode_mixed",
+    config: Qwen36Config = QWEN36_TOY,
+    include_weight_readers: bool = False,
+    include_mlp: bool = False,
+    mlp_iter: int = 0,
 ) -> Topology:
     if gdn_iter < 1 or attn_iter < 1:
         raise ValueError(
             f"qwen36_decode_topology: iter counts must be >= 1, got "
             f"gdn_iter={gdn_iter}, attn_iter={attn_iter}")
-    from dataclasses import replace
-    gdn = gdn_topology()
-    attn = _rename_streams(attention_topology(), "attn")
+    gdn = gdn_topology(config=config,
+                       include_weight_readers=include_weight_readers)
+    attn = _rename_streams(
+        attention_topology(config=config,
+                           include_weight_readers=include_weight_readers),
+        "attn")
     gdn_nodes = tuple(replace(n, iter_count=gdn_iter) for n in gdn.nodes)
     attn_nodes = tuple(replace(n, iter_count=attn_iter) for n in attn.nodes)
+    out_nodes = gdn_nodes + attn_nodes
+    if include_mlp:
+        # Real decode runs MLP once per layer: 48 GDN layers + 16 attn
+        # layers = 64 MLP iterations. mlp_iter=0 means "pick that total".
+        effective_mlp_iter = (mlp_iter if mlp_iter > 0
+                              else gdn_iter + attn_iter)
+        mlp = mlp_topology(config=config)
+        mlp_nodes = tuple(replace(n, iter_count=effective_mlp_iter)
+                          for n in mlp.nodes)
+        out_nodes = out_nodes + mlp_nodes
     return Topology(
         name=name,
-        nodes=gdn_nodes + attn_nodes,
+        nodes=out_nodes,
         input_consumer=gdn.input_consumer,
         output_producer=attn.output_producer,
     )
@@ -220,18 +250,29 @@ def qwen36_decode_topology(
 def qwen36_prefill_topology(
     seq_len: int,
     name: str = "qwen36.prefill_mixed",
+    config: Qwen36Config = QWEN36_TOY,
+    include_weight_readers: bool = False,
+    include_mlp: bool = False,
 ) -> Topology:
     if seq_len < 1:
         raise ValueError(
             f"qwen36_prefill_topology: seq_len must be >= 1, got {seq_len}")
-    from dataclasses import replace
-    gdn = gdn_topology()
-    attn = _rename_streams(attention_topology(), "attn")
+    gdn = gdn_topology(config=config,
+                       include_weight_readers=include_weight_readers)
+    attn = _rename_streams(
+        attention_topology(config=config,
+                           include_weight_readers=include_weight_readers),
+        "attn")
     gdn_nodes = tuple(replace(n, iter_count=seq_len) for n in gdn.nodes)
     attn_nodes = tuple(replace(n, iter_count=seq_len) for n in attn.nodes)
+    out_nodes = gdn_nodes + attn_nodes
+    if include_mlp:
+        mlp = mlp_topology(config=config)
+        mlp_nodes = tuple(replace(n, iter_count=seq_len) for n in mlp.nodes)
+        out_nodes = out_nodes + mlp_nodes
     return Topology(
         name=name,
-        nodes=gdn_nodes + attn_nodes,
+        nodes=out_nodes,
         input_consumer=gdn.input_consumer,
         output_producer=attn.output_producer,
     )
@@ -267,37 +308,148 @@ class HandoffPair:
 def qwen36_handoff(
     seq_len: int, gdn_iter: int, attn_iter: int,
     name_prefix: str = "qwen36",
+    config: Qwen36Config = QWEN36_TOY,
+    include_weight_readers: bool = False,
+    include_mlp: bool = False,
 ) -> HandoffPair:
     prefill = qwen36_prefill_topology(
-        seq_len=seq_len, name=f"{name_prefix}.prefill_mixed")
+        seq_len=seq_len, name=f"{name_prefix}.prefill_mixed",
+        config=config, include_weight_readers=include_weight_readers,
+        include_mlp=include_mlp)
     decode = qwen36_decode_topology(
         gdn_iter=gdn_iter, attn_iter=attn_iter,
-        name=f"{name_prefix}.decode_mixed")
+        name=f"{name_prefix}.decode_mixed",
+        config=config, include_weight_readers=include_weight_readers,
+        include_mlp=include_mlp)
     return HandoffPair(
         prefill=prefill, decode=decode, shared_states=_HANDOFF_STATES)
 
 
-def gdn_topology() -> Topology:
+# GDN weight-ring streamers. Each row names the streamer node, the stream
+# it produces, and the GDN worker that consumes the stream. The target
+# worker gains the stream on its consumes list; its BRISC therefore waits
+# on an extra sem per iter and the weight ring must be sized in the
+# problem's WeightRingSpec. The eight entries mirror the fused qkvzba
+# projection plus four conv taps, the delta-rule A/beta parameters, the
+# rms_norm_gated gate weight, and the GDN output projection.
+_GDN_WEIGHT_READERS: Tuple[Tuple[str, str, str], ...] = (
+    ("w_qkvzba_reader", "w_qkvzba", "qkvzba_proj"),
+    ("w_q_conv_reader", "w_q_conv", "q_conv"),
+    ("w_k_conv_reader", "w_k_conv", "k_conv"),
+    ("w_v_conv_reader", "w_v_conv", "v_conv"),
+    ("w_z_reader", "w_z", "rms_norm_gated"),
+    ("w_a_reader", "w_a", "delta_rule"),
+    ("w_b_reader", "w_b", "delta_rule"),
+    ("w_o_reader", "w_o", "o_proj"),
+)
+
+
+def _attach_weight_readers(
+    nodes: List[TopologyNode],
+    readers: Tuple[Tuple[str, str, str], ...],
+) -> List[TopologyNode]:
+    # Adds one streamer per reader row and extends the target worker's
+    # consumes list with the new stream. Producer and consumer both get
+    # tile_rate 1 for the weight stream: one tile per layer iter.
+    by_name = {n.name: i for i, n in enumerate(nodes)}
+    for reader_name, stream, target in readers:
+        if target not in by_name:
+            raise ValueError(
+                f"_attach_weight_readers: target {target!r} missing for "
+                f"reader {reader_name!r}")
+        idx = by_name[target]
+        tgt = nodes[idx]
+        nodes[idx] = TopologyNode(
+            name=tgt.name,
+            role=tgt.role,
+            consumes=tgt.consumes + (stream,),
+            produces=tgt.produces,
+            tile_rates=tgt.tile_rates,
+            output_cycle=tgt.output_cycle,
+            iter_count=tgt.iter_count,
+        )
+    out: List[TopologyNode] = list(nodes)
+    for reader_name, stream, _target in readers:
+        out.append(TopologyNode(reader_name, "streamer", (), (stream,)))
+    return out
+
+
+def gdn_topology(
+    config: Qwen36Config = QWEN36_TOY,
+    include_weight_readers: bool = False,
+) -> Topology:
+    # Config is passed through for downstream tile_rates / output_cycle
+    # wiring that lands in Phase 3+ (NK/NV/DK/DV/CONV_K from config
+    # feed the delta-rule recurrent state slot sizing and the conv
+    # history stream rates). GDN input / output shapes are identical
+    # between QWEN36_TOY and QWEN36_27B (both derive their GDN block
+    # from NK=16, NV=48, DK=DV=128, CONV_K=4), so the per-stream rates
+    # here stay at the default 1-per-iter until compute-body landing.
+    nodes: List[TopologyNode] = [
+        TopologyNode("x_norm_reader", "streamer", (), ("x_norm",)),
+        TopologyNode(
+            "qkvzba_proj", "worker", ("x_norm",),
+            ("q", "k", "v", "z", "beta_pre", "a_pre")),
+        TopologyNode("q_conv", "worker", ("q",), ("q_c",)),
+        TopologyNode("k_conv", "worker", ("k",), ("k_c",)),
+        TopologyNode("v_conv", "worker", ("v",), ("v_c",)),
+        TopologyNode("l2norm_q", "worker", ("q_c",), ("q_n",)),
+        TopologyNode("l2norm_k", "worker", ("k_c",), ("k_n",)),
+        TopologyNode(
+            "delta_rule", "worker",
+            ("q_n", "k_n", "v_c", "beta_pre", "a_pre"), ("o",)),
+        TopologyNode("rms_norm_gated", "worker",
+                     ("o", "z"), ("o_norm",)),
+        TopologyNode("o_proj", "worker", ("o_norm",), ("gdn_out",)),
+        TopologyNode("gdn_writer", "tail", ("gdn_out",), ()),
+    ]
+    if include_weight_readers:
+        nodes = _attach_weight_readers(nodes, _GDN_WEIGHT_READERS)
     return Topology(
         name="qwen36.gdn",
-        nodes=(
-            TopologyNode("x_norm_reader", "streamer", (), ("x_norm",)),
-            TopologyNode(
-                "qkvzba_proj", "worker", ("x_norm",),
-                ("q", "k", "v", "z", "beta_pre", "a_pre")),
-            TopologyNode("q_conv", "worker", ("q",), ("q_c",)),
-            TopologyNode("k_conv", "worker", ("k",), ("k_c",)),
-            TopologyNode("v_conv", "worker", ("v",), ("v_c",)),
-            TopologyNode("l2norm_q", "worker", ("q_c",), ("q_n",)),
-            TopologyNode("l2norm_k", "worker", ("k_c",), ("k_n",)),
-            TopologyNode(
-                "delta_rule", "worker",
-                ("q_n", "k_n", "v_c", "beta_pre", "a_pre"), ("o",)),
-            TopologyNode("rms_norm_gated", "worker",
-                         ("o", "z"), ("o_norm",)),
-            TopologyNode("o_proj", "worker", ("o_norm",), ("gdn_out",)),
-            TopologyNode("gdn_writer", "tail", ("gdn_out",), ()),
-        ),
+        nodes=tuple(nodes),
         input_consumer="qkvzba_proj",
         output_producer="o_proj",
+    )
+
+
+# SwiGLU MLP: gate = silu(h @ W_gate), up = h @ W_up, mlp_out =
+# (gate * up) @ W_down. Matches tt-qwen-resident model.py's
+# `silu(h @ G) * (h @ U) @ D`. The compute body (silu, elementwise mul,
+# final matmul) is Phase 5 work; here the topology lays down one worker
+# per op plus a weight reader for each of the three weight matrices and
+# an input / output streamer pair. mlp_h_hub fans h out to the gate and
+# up workers — a streamer may push only one consumer, so a hub owns the
+# cross-worker broadcast of the activation.
+def mlp_topology(config: Qwen36Config = QWEN36_TOY) -> Topology:
+    # The intermediate / hidden widths from config scale the DRAM sizes
+    # on the WeightRingSpec side (W_gate/W_up: hidden x intermediate;
+    # W_down: intermediate x hidden). Per-iter stream tile_rates stay
+    # at 1 — one layer per outer iter at decode — so the graph is
+    # topology-structural and independent of config shape.
+    _ = config
+    nodes: List[TopologyNode] = [
+        TopologyNode("mlp_h_reader", "streamer", (), ("mlp_h",)),
+        TopologyNode("mlp_h_hub", "hub", ("mlp_h",),
+                     ("mlp_h_gate", "mlp_h_up")),
+        TopologyNode("mlp_gate", "worker",
+                     ("mlp_h_gate", "w_mlp_gate"), ("mlp_gate_out",)),
+        TopologyNode("mlp_up", "worker",
+                     ("mlp_h_up", "w_mlp_up"), ("mlp_up_out",)),
+        TopologyNode("mlp_down", "worker",
+                     ("mlp_gate_out", "mlp_up_out", "w_mlp_down"),
+                     ("mlp_out",)),
+        TopologyNode("mlp_writer", "tail", ("mlp_out",), ()),
+        TopologyNode("w_mlp_gate_reader", "streamer", (),
+                     ("w_mlp_gate",)),
+        TopologyNode("w_mlp_up_reader", "streamer", (),
+                     ("w_mlp_up",)),
+        TopologyNode("w_mlp_down_reader", "streamer", (),
+                     ("w_mlp_down",)),
+    ]
+    return Topology(
+        name="qwen36.mlp",
+        nodes=tuple(nodes),
+        input_consumer="mlp_h_hub",
+        output_producer="mlp_down",
     )
