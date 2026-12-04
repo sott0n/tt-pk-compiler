@@ -1,44 +1,41 @@
-"""Qwen3.6-27B decoder-layer snapshot as an AnalysisProblem.
+"""Qwen3.6 decoder-layer snapshot as an AnalysisProblem.
 
-Numbers are the model's public config. They feed the search's weighting
-only; CP3 does not require them to drive an accurate placement.
+Shape numbers come from Qwen36Config (default QWEN36_TOY keeps M1-M5
+hardcoded behaviour; QWEN36_27B holds the real model). They feed the
+search's weighting only; CP3 does not require them to drive an accurate
+placement.
 """
 
 from __future__ import annotations
 
 from .problem import (AnalysisProblem, ComputeKernelConfig, DecoderLayerSpec,
                       HardwareSpec, KernelSpec)
+from .qwen36_config import QWEN36_27B, QWEN36_TOY, Qwen36Config
 
 
-_HIDDEN = 4096
-_HEAD_DIM = 128
-_NUM_HEADS = 32
-_NUM_KV_HEADS = 8
-_INTERMEDIATE = 11008
-_QKV_OUT = _HEAD_DIM * (_NUM_HEADS + 2 * _NUM_KV_HEADS)
-# Attention weight calibrated so attention gets ~10-15% of the worker
-# grid at the Qwen3.6-27B shape, roughly matching the compute share
-# observed in the M0 Resident baseline. The decode-side scaling factor
-# is a tuning constant, not a true context length; a real roofline-ish
-# cost model lands in a later checkpoint.
+# Weight attention so it gets ~10-15% of the worker grid at Qwen3.6-27B
+# shape, roughly the compute share the M0 Resident baseline shows. The
+# decode scale factor is a tuning constant; a roofline cost model is a
+# later checkpoint.
 _ATTN_DECODE_SCALE = 64
-_ATTN_COST = _HEAD_DIM * _HEAD_DIM * _NUM_HEADS * _ATTN_DECODE_SCALE
 
 
-def qwen36_27b_layer() -> DecoderLayerSpec:
+def qwen36_27b_layer(config: Qwen36Config = QWEN36_TOY) -> DecoderLayerSpec:
+    attn_cost = config.head_dim * config.head_dim * config.num_q_heads * \
+        _ATTN_DECODE_SCALE
     return DecoderLayerSpec(kernels=(
-        KernelSpec("qwen36.qkv_proj", k=_HIDDEN, n=_QKV_OUT,
+        KernelSpec("qwen36.qkv_proj", k=config.hidden, n=config.qkv_out,
                    produces="qkv", consumes=("x_norm",)),
-        KernelSpec("qwen36.attention", k=_HEAD_DIM, n=_HEAD_DIM,
+        KernelSpec("qwen36.attention", k=config.head_dim, n=config.head_dim,
                    produces="attn", consumes=("qkv",),
-                   cost=_ATTN_COST),
-        KernelSpec("qwen36.o_proj", k=_HEAD_DIM * _NUM_HEADS, n=_HIDDEN,
+                   cost=attn_cost),
+        KernelSpec("qwen36.o_proj", k=config.attn_out, n=config.hidden,
                    produces="attn_proj", consumes=("attn",)),
-        KernelSpec("qwen36.mlp_gate", k=_HIDDEN, n=_INTERMEDIATE,
+        KernelSpec("qwen36.mlp_gate", k=config.hidden, n=config.intermediate,
                    produces="gate", consumes=("x_norm2",)),
-        KernelSpec("qwen36.mlp_up", k=_HIDDEN, n=_INTERMEDIATE,
+        KernelSpec("qwen36.mlp_up", k=config.hidden, n=config.intermediate,
                    produces="up", consumes=("x_norm2",)),
-        KernelSpec("qwen36.mlp_down", k=_INTERMEDIATE, n=_HIDDEN,
+        KernelSpec("qwen36.mlp_down", k=config.intermediate, n=config.hidden,
                    produces="mlp_out", consumes=("gate", "up")),
     ))
 
@@ -68,9 +65,11 @@ def bh_p150_hardware() -> HardwareSpec:
                         default_compute_config=policy)
 
 
-def qwen36_27b_problem() -> AnalysisProblem:
+def qwen36_27b_problem(
+    config: Qwen36Config = QWEN36_TOY,
+) -> AnalysisProblem:
     return AnalysisProblem(
-        model_name="qwen36_27b",
-        layer=qwen36_27b_layer(),
+        model_name=config.name,
+        layer=qwen36_27b_layer(config),
         hardware=bh_p150_hardware(),
     )
