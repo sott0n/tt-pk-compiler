@@ -138,6 +138,13 @@ class StateBufferSpec:
     # DRAM allocation and the phase-boundary sync stay on the host; the
     # compiler only records the identity contract.
     shared_identity: str = ""
+    # Where the slot lives. "l1" (default): tile_count is per-core L1
+    # tile count, counted in the strategy L1 budget. "dram": tile_count
+    # is the total per-slot tile count (e.g. KV cache of a whole layer,
+    # recurrent S of a whole layer), the slot sits in DRAM and the
+    # per-core L1 cost is paid by the streaming CB the worker already
+    # reserves; the L1 budget check skips it.
+    storage: str = "l1"
 
 
 @dataclass(frozen=True)

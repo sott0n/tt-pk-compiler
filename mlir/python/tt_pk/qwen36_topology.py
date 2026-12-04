@@ -14,6 +14,11 @@ from .problem import StateBufferSpec
 from .qwen36_config import QWEN36_TOY, Qwen36Config
 
 
+# One tile is TILE x TILE elements; used to convert config dims into
+# tiles (head_dim / TILE, max_pos / TILE, ...).
+TILE = 32
+
+
 # Backward-compat module constants. New code should accept a
 # Qwen36Config directly; these aliases preserve M1-M5 call sites that
 # still read the toy shape as module attributes.
@@ -79,6 +84,7 @@ _ATTN_WEIGHT_READERS: Tuple[Tuple[str, str, str], ...] = (
 def attention_topology(
     config: Qwen36Config = QWEN36_TOY,
     include_weight_readers: bool = False,
+    chunk_kv: bool = False,
 ) -> Topology:
     # hd: contraction width per S output tile along the head dim (Q @
     #   K^T, hd Q and hd K tiles per S tile). 4 for QWEN36_TOY (HD=128),
@@ -88,6 +94,21 @@ def attention_topology(
     #   from ROT (rotary dim), 2 for both TOY (ROT=64) and 27B (ROT=64).
     hd = config.head_dim // 32
     l = config.rot_dim // 32
+    # chunk_kv=False keeps the kernel scaffold emitted here binary
+    # identical to the Phase 1/2 baseline: reader_k / reader_v push
+    # (hd * l) tiles per iter and cycle every 8 output tiles. chunk_kv
+    # =True switches the KV stream to the resident-side per-chunk
+    # pattern: one iter is one kv_block of KV positions, so the readers
+    # and qk / pv see kv_block * hd tiles per iter and cycle over the
+    # whole max_pos window (max_pos / TILE tiles per kv head). The
+    # caller is then responsible for setting iter_count to the per-chunk
+    # unit (max_pos / (TILE * kv_block) blocks per layer).
+    if chunk_kv:
+        kv_rate = config.kv_block * hd
+        kv_cycle = max(config.max_pos // TILE, 1)
+    else:
+        kv_rate = hd * l
+        kv_cycle = 8
     # Producer-side tile_rates mirror the consumer's per-iter burst so
     # _derive_sem_graph sees rate_in == rate_out on every attn edge; the
     # sem protocol bumps once per pushed tile, and a lower producer rate
@@ -96,18 +117,18 @@ def attention_topology(
         TopologyNode("reader_q", "streamer", (), ("q",),
                      tile_rates=(("q", hd),)),
         TopologyNode("reader_k", "streamer", (), ("k",),
-                     tile_rates=(("k", hd * l),),
-                     output_cycle=(("k", 8),)),
+                     tile_rates=(("k", kv_rate),),
+                     output_cycle=(("k", kv_cycle),)),
         TopologyNode("reader_v", "streamer", (), ("v",),
-                     tile_rates=(("v", hd * l),),
-                     output_cycle=(("v", 8),)),
+                     tile_rates=(("v", kv_rate),),
+                     output_cycle=(("v", kv_cycle),)),
         TopologyNode("qk", "worker", ("q", "k"), ("s",),
-                     tile_rates=(("q", hd), ("k", hd * l),
+                     tile_rates=(("q", hd), ("k", kv_rate),
                                  ("s", l))),
         TopologyNode("softmax", "worker", ("s",), ("p",),
                      tile_rates=(("s", l), ("p", l))),
         TopologyNode("pv", "worker", ("p", "v"), ("o",),
-                     tile_rates=(("p", l), ("v", l * hd),
+                     tile_rates=(("p", l), ("v", kv_rate),
                                  ("o", hd))),
         TopologyNode("concat_heads", "hub", ("o",), ("attn",),
                      tile_rates=(("o", hd),)),
@@ -202,16 +223,20 @@ def qwen36_decode_topology(
     include_weight_readers: bool = False,
     include_mlp: bool = False,
     mlp_iter: int = 0,
+    wire_rates: bool = False,
+    chunk_kv: bool = False,
 ) -> Topology:
     if gdn_iter < 1 or attn_iter < 1:
         raise ValueError(
             f"qwen36_decode_topology: iter counts must be >= 1, got "
             f"gdn_iter={gdn_iter}, attn_iter={attn_iter}")
     gdn = gdn_topology(config=config,
-                       include_weight_readers=include_weight_readers)
+                       include_weight_readers=include_weight_readers,
+                       wire_rates=wire_rates)
     attn = _rename_streams(
         attention_topology(config=config,
-                           include_weight_readers=include_weight_readers),
+                           include_weight_readers=include_weight_readers,
+                           chunk_kv=chunk_kv),
         "attn")
     gdn_nodes = tuple(replace(n, iter_count=gdn_iter) for n in gdn.nodes)
     attn_nodes = tuple(replace(n, iter_count=attn_iter) for n in attn.nodes)
@@ -253,15 +278,19 @@ def qwen36_prefill_topology(
     config: Qwen36Config = QWEN36_TOY,
     include_weight_readers: bool = False,
     include_mlp: bool = False,
+    wire_rates: bool = False,
+    chunk_kv: bool = False,
 ) -> Topology:
     if seq_len < 1:
         raise ValueError(
             f"qwen36_prefill_topology: seq_len must be >= 1, got {seq_len}")
     gdn = gdn_topology(config=config,
-                       include_weight_readers=include_weight_readers)
+                       include_weight_readers=include_weight_readers,
+                       wire_rates=wire_rates)
     attn = _rename_streams(
         attention_topology(config=config,
-                           include_weight_readers=include_weight_readers),
+                           include_weight_readers=include_weight_readers,
+                           chunk_kv=chunk_kv),
         "attn")
     gdn_nodes = tuple(replace(n, iter_count=seq_len) for n in gdn.nodes)
     attn_nodes = tuple(replace(n, iter_count=seq_len) for n in attn.nodes)
@@ -278,21 +307,69 @@ def qwen36_prefill_topology(
     )
 
 
-# Prefill writes and decode reads the same DRAM-backed region through one
-# shared_identity key per state. qwen36 carries two cross-phase caches:
-# the GQA K/V cache the attention cluster consumes, and the recurrent S
-# the GDN delta rule accumulates. Both specs here are the handshake
-# records — DRAM placement and the phase-boundary sync stay on the host.
-# Tile counts are per-slot and iter-independent (the PK invariant); the
-# host sizes the DRAM region to tile_count * ring_depth as usual.
-_HANDOFF_STATES: Tuple[StateBufferSpec, ...] = (
-    StateBufferSpec(
-        name="kv_cache", tile_count=16, nodes=("qk", "pv"),
-        shared_identity="qwen36.kv_cache"),
-    StateBufferSpec(
-        name="recurrent_s", tile_count=8, nodes=("delta_rule",),
-        shared_identity="qwen36.recurrent_s"),
-)
+def _kv_cache_tiles(config: Qwen36Config) -> int:
+    # One layer's KV cache in DRAM. K and V each hold [max_pos, NKV, HD];
+    # one tile is TILE x TILE, so tiles per side =
+    # (max_pos / TILE) * (NKV * HD / TILE). The host doubles for K+V.
+    tiles_per_side = (config.max_pos // TILE) * (
+        config.num_kv_heads * config.head_dim // TILE)
+    return 2 * tiles_per_side
+
+
+def _recurrent_s_tiles(config: Qwen36Config) -> int:
+    # One layer's GDN recurrent state in DRAM: fp32 [NV, DK, DV] per
+    # chip, counted in fp32 tiles (dtype="fp32" on the spec). The host
+    # multiplies tile_count by the fp32 tile size to size the DRAM
+    # region; the L1 budget check skips this spec (storage="dram").
+    return (config.gdn_num_v_heads
+            * (config.gdn_head_dim_k // TILE)
+            * (config.gdn_head_dim_v // TILE))
+
+
+def _conv_history_tiles(config: Qwen36Config) -> int:
+    # Per-conv history depth: CONV_K - 1 tiles per worker. Lives in L1
+    # on the matching conv_* core, one tile per tap of the depthwise
+    # conv. storage="l1" so it is counted in the budget.
+    return max(0, config.gdn_conv_k - 1)
+
+
+def handoff_states(
+    config: Qwen36Config = QWEN36_TOY,
+) -> Tuple[StateBufferSpec, ...]:
+    # Prefill writes and decode reads the same DRAM-backed region through
+    # one shared_identity key per state. qwen36 carries two cross-phase
+    # slots: the GQA K/V cache the attention cluster consumes, and the
+    # recurrent S the GDN delta rule accumulates. storage="dram" tells
+    # the L1 budget check to skip these specs; the per-core L1 cost is
+    # paid by the streaming CB the attention / delta_rule worker already
+    # reserves.
+    return (
+        StateBufferSpec(
+            name="kv_cache", tile_count=_kv_cache_tiles(config),
+            dtype="bfp8_b", nodes=("qk", "pv"),
+            shared_identity="qwen36.kv_cache", storage="dram"),
+        StateBufferSpec(
+            name="recurrent_s", tile_count=_recurrent_s_tiles(config),
+            dtype="fp32", nodes=("delta_rule",),
+            shared_identity="qwen36.recurrent_s", storage="dram"),
+    )
+
+
+def gdn_resident_states(
+    config: Qwen36Config = QWEN36_TOY,
+) -> Tuple[StateBufferSpec, ...]:
+    # Per-conv history buffers (phase-local L1 state, no cross-phase
+    # shared_identity). Each worker's own conv input ring; depth is
+    # CONV_K - 1 (the taps fed by the past CONV_K - 1 tokens).
+    depth = _conv_history_tiles(config)
+    return (
+        StateBufferSpec("conv_state_q", tile_count=depth,
+                        nodes=("q_conv",)),
+        StateBufferSpec("conv_state_k", tile_count=depth,
+                        nodes=("k_conv",)),
+        StateBufferSpec("conv_state_v", tile_count=depth,
+                        nodes=("v_conv",)),
+    )
 
 
 @dataclass(frozen=True)
@@ -311,18 +388,22 @@ def qwen36_handoff(
     config: Qwen36Config = QWEN36_TOY,
     include_weight_readers: bool = False,
     include_mlp: bool = False,
+    wire_rates: bool = False,
+    chunk_kv: bool = False,
 ) -> HandoffPair:
     prefill = qwen36_prefill_topology(
         seq_len=seq_len, name=f"{name_prefix}.prefill_mixed",
         config=config, include_weight_readers=include_weight_readers,
-        include_mlp=include_mlp)
+        include_mlp=include_mlp,
+        wire_rates=wire_rates, chunk_kv=chunk_kv)
     decode = qwen36_decode_topology(
         gdn_iter=gdn_iter, attn_iter=attn_iter,
         name=f"{name_prefix}.decode_mixed",
         config=config, include_weight_readers=include_weight_readers,
-        include_mlp=include_mlp)
+        include_mlp=include_mlp,
+        wire_rates=wire_rates, chunk_kv=chunk_kv)
     return HandoffPair(
-        prefill=prefill, decode=decode, shared_states=_HANDOFF_STATES)
+        prefill=prefill, decode=decode, shared_states=handoff_states(config))
 
 
 # GDN weight-ring streamers. Each row names the streamer node, the stream
@@ -377,30 +458,64 @@ def _attach_weight_readers(
 def gdn_topology(
     config: Qwen36Config = QWEN36_TOY,
     include_weight_readers: bool = False,
+    wire_rates: bool = False,
 ) -> Topology:
-    # Config is passed through for downstream tile_rates / output_cycle
-    # wiring that lands in Phase 3+ (NK/NV/DK/DV/CONV_K from config
-    # feed the delta-rule recurrent state slot sizing and the conv
-    # history stream rates). GDN input / output shapes are identical
-    # between QWEN36_TOY and QWEN36_27B (both derive their GDN block
-    # from NK=16, NV=48, DK=DV=128, CONV_K=4), so the per-stream rates
-    # here stay at the default 1-per-iter until compute-body landing.
+    # wire_rates=False leaves every stream at the default rate 1, keeping
+    # the kernel scaffold emitted here binary-identical to the Phase 1/2
+    # baseline. wire_rates=True derives per-iter burst sizes from
+    # DK/DV/TILE so one iter is one GDN head's worth of state update (the
+    # resident delta_rule inner granularity): dk Q tiles, dk K tiles, dv
+    # V tiles, dv Z tiles, 1 beta tile, 1 a tile, 1 gdn_out tile. Rate
+    # parity on every edge comes from the matched producer/consumer pair.
+    dk = max(1, config.gdn_head_dim_k // TILE)
+    dv = max(1, config.gdn_head_dim_v // TILE)
+    if wire_rates:
+        qkvzba_rates = (("q", dk), ("k", dk), ("v", dv), ("z", dv),
+                        ("beta_pre", 1), ("a_pre", 1))
+        q_conv_rates = (("q", dk), ("q_c", dk))
+        k_conv_rates = (("k", dk), ("k_c", dk))
+        v_conv_rates = (("v", dv), ("v_c", dv))
+        l2norm_q_rates = (("q_c", dk), ("q_n", dk))
+        l2norm_k_rates = (("k_c", dk), ("k_n", dk))
+        delta_rule_rates = (("q_n", dk), ("k_n", dk), ("v_c", dv),
+                            ("beta_pre", 1), ("a_pre", 1), ("o", dv))
+        rms_norm_gated_rates = (("o", dv), ("z", dv), ("o_norm", dv))
+        o_proj_rates = (("o_norm", dv),)
+    else:
+        qkvzba_rates = ()
+        q_conv_rates = ()
+        k_conv_rates = ()
+        v_conv_rates = ()
+        l2norm_q_rates = ()
+        l2norm_k_rates = ()
+        delta_rule_rates = ()
+        rms_norm_gated_rates = ()
+        o_proj_rates = ()
     nodes: List[TopologyNode] = [
         TopologyNode("x_norm_reader", "streamer", (), ("x_norm",)),
         TopologyNode(
             "qkvzba_proj", "worker", ("x_norm",),
-            ("q", "k", "v", "z", "beta_pre", "a_pre")),
-        TopologyNode("q_conv", "worker", ("q",), ("q_c",)),
-        TopologyNode("k_conv", "worker", ("k",), ("k_c",)),
-        TopologyNode("v_conv", "worker", ("v",), ("v_c",)),
-        TopologyNode("l2norm_q", "worker", ("q_c",), ("q_n",)),
-        TopologyNode("l2norm_k", "worker", ("k_c",), ("k_n",)),
+            ("q", "k", "v", "z", "beta_pre", "a_pre"),
+            tile_rates=qkvzba_rates),
+        TopologyNode("q_conv", "worker", ("q",), ("q_c",),
+                     tile_rates=q_conv_rates),
+        TopologyNode("k_conv", "worker", ("k",), ("k_c",),
+                     tile_rates=k_conv_rates),
+        TopologyNode("v_conv", "worker", ("v",), ("v_c",),
+                     tile_rates=v_conv_rates),
+        TopologyNode("l2norm_q", "worker", ("q_c",), ("q_n",),
+                     tile_rates=l2norm_q_rates),
+        TopologyNode("l2norm_k", "worker", ("k_c",), ("k_n",),
+                     tile_rates=l2norm_k_rates),
         TopologyNode(
             "delta_rule", "worker",
-            ("q_n", "k_n", "v_c", "beta_pre", "a_pre"), ("o",)),
+            ("q_n", "k_n", "v_c", "beta_pre", "a_pre"), ("o",),
+            tile_rates=delta_rule_rates),
         TopologyNode("rms_norm_gated", "worker",
-                     ("o", "z"), ("o_norm",)),
-        TopologyNode("o_proj", "worker", ("o_norm",), ("gdn_out",)),
+                     ("o", "z"), ("o_norm",),
+                     tile_rates=rms_norm_gated_rates),
+        TopologyNode("o_proj", "worker", ("o_norm",), ("gdn_out",),
+                     tile_rates=o_proj_rates),
         TopologyNode("gdn_writer", "tail", ("gdn_out",), ()),
     ]
     if include_weight_readers:
