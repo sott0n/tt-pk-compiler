@@ -45,3 +45,11 @@ class StrategyParams:
     state: StateBuffer = field(default_factory=StateBuffer)
     step_loop: str = "fused"
     cb_sizes: Tuple[Tuple[str, int], ...] = ()
+    # Off keeps the COMPUTE slot's `// ===== Agent compute here =====`
+    # gap empty, preserving the Phase 1-4 bit-identity invariant for TOY
+    # topologies and every M1-M5 test. On routes each known node name to
+    # a parametric LLK call sequence (matmul / sfpu / fused delta_rule)
+    # that lands between the two marker comments the structural verifier
+    # still searches for. Phase 6 flips this on for every real decode and
+    # extends the dispatch with density/fusion-aware role compounds.
+    emit_compute_bodies: bool = False
