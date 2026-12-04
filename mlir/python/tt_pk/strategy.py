@@ -15,6 +15,7 @@ irreducible values the compiler keeps.
 from dataclasses import dataclass, field
 from typing import Dict, List, Tuple
 
+from .codegen_types import canonical_dtype, math_fidelity_for, tile_bytes
 from .params import StrategyParams
 from .problem import (AnalysisProblem, HardwareSpec, MeshSpec,
                       StateBufferSpec, WeightRingSpec)
@@ -94,6 +95,13 @@ class Strategy:
     # not listed here fall back to `iter_count`; the host reads this to
     # pick the right ct_arg 0 value per kernel.
     iter_count_by_node: Tuple[Tuple[str, int], ...] = ()
+    # Per-node math_fidelity derived from the lowest-precision weight
+    # ring that targets the node (math_fidelity_for in codegen_types).
+    # Nodes with no weight ring, or whose weights are all bf16, get
+    # "hifi4". Phase 5 reads this when emitting the compute body's LLK
+    # init so an unpack against a bfp4 ring lowers to LoFi4 and never
+    # a higher fidelity than the operand pair supports.
+    node_fidelities: Tuple[Tuple[str, str], ...] = ()
 
 
 class StrategyError(ValueError):
@@ -148,8 +156,15 @@ def _assign_roles(
 def _derive_cbs(
     topology: Topology, roles: Tuple[RoleAssignment, ...],
     params: StrategyParams,
+    weight_rings: Tuple[WeightRingSpec, ...] = (),
 ) -> Tuple[CBLayout, ...]:
     overrides = {k: v for k, v in params.cb_sizes}
+    # A weight ring's name doubles as the stream name its reader produces;
+    # the ring's dtype therefore sets the CB page size and MLIR dtype for
+    # every CB on that stream. Activation streams have no ring and fall
+    # back to bf16, matching the Phase 1-3 default.
+    weight_dtype: Dict[str, str] = {w.name: canonical_dtype(w.dtype)
+                                    for w in weight_rings}
     cores_by_node = {r.node: r.cores for r in roles}
     streams: Dict[str, Tuple[Tuple[int, int], ...]] = {}
     for node in topology.nodes:
@@ -172,9 +187,10 @@ def _derive_cbs(
     for idx, (name, cores) in enumerate(streams.items()):
         default = max(2, 2 * max_rate[name])
         tile_count = overrides.get(name, default)
+        dtype = weight_dtype.get(name, "bf16")
         out.append(CBLayout(
-            name=name, buffer_index=idx, dtype="bf16",
-            page_size=2048, tile_count=tile_count, cores=cores))
+            name=name, buffer_index=idx, dtype=dtype,
+            page_size=tile_bytes(dtype), tile_count=tile_count, cores=cores))
     return tuple(out)
 
 
@@ -282,10 +298,6 @@ def _place_state_buffers(
     return tuple(out)
 
 
-# bf16 tile is 32x32 half-precision + metadata; TTNN reports 2112 bytes.
-_BF16_TILE_BYTES = 2112
-
-
 # PK invariant: resident L1 is the per-iter window — one ring's worth of
 # weight tiles, one layer's recurrent state, a few CB slots. iter_count
 # is the number of windows the host walks through at runtime, so it must
@@ -301,11 +313,11 @@ def _check_l1_budget(
 ) -> None:
     per_core: Dict[Tuple[int, int], int] = {}
     for cb in cbs:
-        bytes_each = cb.tile_count * _BF16_TILE_BYTES
+        bytes_each = cb.tile_count * tile_bytes(cb.dtype)
         for c in cb.cores:
             per_core[c] = per_core.get(c, 0) + bytes_each
     for ring in rings:
-        bytes_each = ring.spec.tile_count * _BF16_TILE_BYTES
+        bytes_each = ring.spec.tile_count * tile_bytes(ring.spec.dtype)
         for c in ring.cores:
             per_core[c] = per_core.get(c, 0) + bytes_each
     for state in states:
@@ -314,7 +326,7 @@ def _check_l1_budget(
         # that already paid its L1 bytes above.
         if state.spec.storage != "l1":
             continue
-        bytes_each = state.spec.tile_count * _BF16_TILE_BYTES
+        bytes_each = state.spec.tile_count * tile_bytes(state.spec.dtype)
         for c in state.cores:
             per_core[c] = per_core.get(c, 0) + bytes_each
     budget = hardware.l1_bytes_per_core
@@ -357,11 +369,34 @@ def _node_iter_counts(
     )
 
 
+# Fidelity ranking: lower index = less precise, so take the min of all
+# rings targeting a node to match the lowest-precision LLK the operand
+# pair supports. "hifi4" is the unconstrained default for pure bf16.
+_FIDELITY_RANK = ("lofi", "hifi2", "hifi3", "hifi4")
+
+
+def _node_fidelities(
+    topology: Topology, rings: Tuple[WeightRingLayout, ...],
+) -> Tuple[Tuple[str, str], ...]:
+    node_names = tuple(n.name for n in topology.nodes)
+    rank = {f: i for i, f in enumerate(_FIDELITY_RANK)}
+    chosen: Dict[str, str] = {}
+    for ring in rings:
+        fid = math_fidelity_for(ring.spec.dtype)
+        targets = ring.spec.nodes if ring.spec.nodes else node_names
+        for node in targets:
+            prev = chosen.get(node)
+            if prev is None or rank[fid] < rank[prev]:
+                chosen[node] = fid
+    return tuple((n, chosen.get(n, "hifi4")) for n in node_names)
+
+
 def compute_strategy(
     problem: AnalysisProblem, topology: Topology, params: StrategyParams,
 ) -> Strategy:
     roles = _assign_roles(topology, problem.hardware, params, problem.mesh)
-    cbs = _derive_cbs(topology, roles, params)
+    cbs = _derive_cbs(topology, roles, params,
+                      weight_rings=problem.weight_rings)
     sem_graph = _attach_back_channels(_derive_sem_graph(topology), cbs)
     rings = _place_weight_rings(problem, roles)
     states = _place_state_buffers(problem, roles)
@@ -372,4 +407,5 @@ def compute_strategy(
                     weight_rings=rings, state_buffers=states,
                     mesh=problem.mesh, params=params,
                     iter_count=topology.iter_count,
-                    iter_count_by_node=iter_by_node)
+                    iter_count_by_node=iter_by_node,
+                    node_fidelities=_node_fidelities(topology, rings))
