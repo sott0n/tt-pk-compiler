@@ -11,32 +11,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Tuple
 
-from .codegen_types import CBSpec, SemSpec
+from .codegen_types import CBSpec, SemSpec, TILE_BYTES_BY_DTYPE
 from .kernel_source import escape_for_mlir
 from .problem import KernelEntry
 from .resident import ResidentOp, ResidentSchedule
 
 
-# Per-dtype 32x32 tile byte count, mirroring tt-mlir's
-# `ttcore::getTileSizeBytes` (lib/Dialect/TTCore/IR/TTCoreOpsTypes.cpp).
-# Keys are the tt-mlir DataType enum spellings as the TTNN parser accepts
-# them in `#ttnn.kernel_cb_format<dtype = ...>`.
-_TILE_BYTES_BY_DTYPE: Dict[str, int] = {
-    "f32": 4096,
-    "f16": 2048,
-    "bf16": 2048,
-    "bfp_f8": 1088,
-    "bfp_bf8": 1088,
-    "bfp_f4": 576,
-    "bfp_bf4": 576,
-    "bfp_f2": 320,
-    "bfp_bf2": 320,
-    "u32": 4096,
-    "u16": 2048,
-    "u8": 1024,
-    "si32": 4096,
-    "i1": 1024,
-}
 _DOUBLE_BUFFER = 2
 
 
@@ -56,14 +36,14 @@ def derive_cbs(op: ResidentOp) -> Tuple[CBSpec, ...]:
 
     Tile count = double_buffer * ceil(K / tile) for inputs/weight and
     double_buffer * ceil(N / tile) for the output. The dtype's tile byte
-    count comes from `_TILE_BYTES_BY_DTYPE`; an unknown dtype raises so
+    count comes from `TILE_BYTES_BY_DTYPE`; an unknown dtype raises so
     the compiler never silently emits a wrong page size.
     """
-    page_size = _TILE_BYTES_BY_DTYPE.get(op.dtype)
+    page_size = TILE_BYTES_BY_DTYPE.get(op.dtype)
     if page_size is None:
         raise NotImplementedError(
             f"codegen has no tile byte count for dtype {op.dtype!r}; "
-            f"known: {sorted(_TILE_BYTES_BY_DTYPE)}")
+            f"known: {sorted(TILE_BYTES_BY_DTYPE)}")
     k_tiles = max(1, (op.k + 31) // 32)
     n_tiles = max(1, (op.n + 31) // 32)
 

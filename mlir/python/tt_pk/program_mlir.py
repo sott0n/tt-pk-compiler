@@ -90,6 +90,9 @@ def _emit_body(name: str, strategy: Strategy, mesh_attr: str = "") -> str:
     attrs.append(
         "tt_pk.state_buffers = " + _fmt_list(
             _fmt_state(s) for s in strategy.state_buffers))
+    fid_items = [f'#tt_pk.node_fidelity<node = "{n}", math = "{f}">'
+                 for n, f in strategy.node_fidelities]
+    attrs.append("tt_pk.node_fidelities = " + _fmt_list(fid_items))
     body = ",\n    ".join(attrs)
     return (
         "module {\n"

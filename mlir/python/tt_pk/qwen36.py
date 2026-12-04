@@ -8,8 +8,10 @@ placement.
 
 from __future__ import annotations
 
+from typing import Tuple
+
 from .problem import (AnalysisProblem, ComputeKernelConfig, DecoderLayerSpec,
-                      HardwareSpec, KernelSpec)
+                      HardwareSpec, KernelSpec, WeightRingSpec)
 from .qwen36_config import QWEN36_27B, QWEN36_TOY, Qwen36Config
 
 
@@ -72,4 +74,47 @@ def qwen36_27b_problem(
         model_name=config.name,
         layer=qwen36_27b_layer(config),
         hardware=bh_p150_hardware(),
+    )
+
+
+# Resident-aligned WeightRingSpec tuple for one full decode layer
+# (GDN + attention + MLP). Attention ring names carry the "attn_" prefix
+# because qwen36_decode_topology pushes attention streams through
+# _rename_streams("attn"); rings must name the post-rename stream so the
+# strategy's CB lookup finds them. Each ring picks its dtype from the
+# Qwen36Config policy, so L1 sizing and MLIR emit read one source of
+# truth. Caller-tunable tile counts because the right depth depends on
+# the chunking pattern (gdn_resident uses 32 for the fused qkvzba,
+# resident attention uses 16 for W_qkv on a p150 1-chip tp).
+def qwen36_weight_rings(
+    config: Qwen36Config = QWEN36_27B,
+    attn_qkv_tiles: int = 16,
+    attn_o_tiles: int = 16,
+    gdn_qkvzba_tiles: int = 32,
+    gdn_conv_tiles: int = 4,
+    gdn_log_tiles: int = 2,
+    gdn_rms_tiles: int = 2,
+    gdn_o_tiles: int = 16,
+    mlp_gate_tiles: int = 16,
+    mlp_up_tiles: int = 16,
+    mlp_down_tiles: int = 16,
+    stages: int = 3,
+) -> Tuple[WeightRingSpec, ...]:
+    def ring(name: str, tile_count: int, nodes: Tuple[str, ...]) -> WeightRingSpec:
+        return WeightRingSpec(
+            name=name, stages=stages, tile_count=tile_count,
+            dtype=config.dtype_for(name), nodes=nodes)
+    return (
+        ring("attn_w_qkv", attn_qkv_tiles, ("qk",)),
+        ring("attn_w_o", attn_o_tiles, ("concat_heads",)),
+        ring("w_qkvzba", gdn_qkvzba_tiles, ("qkvzba_proj",)),
+        ring("w_conv_q", gdn_conv_tiles, ("q_conv",)),
+        ring("w_conv_k", gdn_conv_tiles, ("k_conv",)),
+        ring("w_conv_v", gdn_conv_tiles, ("v_conv",)),
+        ring("w_log", gdn_log_tiles, ("delta_rule",)),
+        ring("w_rms", gdn_rms_tiles, ("rms_norm_gated",)),
+        ring("w_o", gdn_o_tiles, ("o_proj",)),
+        ring("w_mlp_gate", mlp_gate_tiles, ("mlp_gate",)),
+        ring("w_mlp_up", mlp_up_tiles, ("mlp_up",)),
+        ring("w_mlp_down", mlp_down_tiles, ("mlp_down",)),
     )
