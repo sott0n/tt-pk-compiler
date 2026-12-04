@@ -39,7 +39,7 @@ def main() -> None:
     plan = greedy_search(problem)
     schedule = lower_to_resident(problem, plan)
 
-    _check(schedule.model_name == "qwen36_27b", "schedule tags model")
+    _check(schedule.model_name == "qwen36_toy", "schedule tags model")
     _check(schedule.hardware == "bh_p150", "schedule tags hardware")
     _check(len(schedule.ops) == 6, "schedule has 6 ops")
     _check({op.kernel_name for op in schedule.ops} == EXPECTED_KERNELS,

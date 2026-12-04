@@ -11,15 +11,19 @@ from dataclasses import dataclass, field
 from typing import Tuple
 
 from .problem import StateBufferSpec
+from .qwen36_config import QWEN36_TOY
 
 
-HIDDEN = 4096
-HEAD_DIM = 128
-NUM_HEADS = 32
-NUM_KV_HEADS = 8
+# Backward-compat module constants. New code should accept a
+# Qwen36Config directly; these aliases preserve M1-M5 call sites that
+# still read the toy shape as module attributes.
+HIDDEN = QWEN36_TOY.hidden
+HEAD_DIM = QWEN36_TOY.head_dim
+NUM_HEADS = QWEN36_TOY.num_q_heads
+NUM_KV_HEADS = QWEN36_TOY.num_kv_heads
 GQA_RATIO = NUM_HEADS // NUM_KV_HEADS
-INTERMEDIATE = 11008
-QKV_OUT = HEAD_DIM * (NUM_HEADS + 2 * NUM_KV_HEADS)
+INTERMEDIATE = QWEN36_TOY.intermediate
+QKV_OUT = QWEN36_TOY.qkv_out
 
 
 @dataclass(frozen=True)

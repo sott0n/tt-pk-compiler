@@ -16,6 +16,7 @@ from .kernel_source import KernelSourceError, escape_for_mlir, load as load_kern
 from .ttnn_lint import LintResult, TTNNLintError, ensure_available, lint
 from .importer import (ImporterError, TTIR_WHITELIST, TTIRProvenance,
                        qwen36_provenance, validate_provenance)
+from .qwen36_config import QWEN36_27B, QWEN36_TOY, Qwen36Config
 from .resident import (ResidentOp, ResidentSchedule, lower_to_resident,
                        to_json as resident_to_json)
 from .search import greedy_search
@@ -26,6 +27,7 @@ __all__ = [
     "KernelSpec",
     "CandidatePlan", "CoreAssignment",
     "greedy_search", "materialize",
+    "Qwen36Config", "QWEN36_TOY", "QWEN36_27B",
     "ResidentOp", "ResidentSchedule", "lower_to_resident",
     "resident_to_json",
     "ImporterError", "TTIR_WHITELIST", "TTIRProvenance",
