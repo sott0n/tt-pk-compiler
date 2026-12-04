@@ -48,9 +48,14 @@ def _fmt_ring(w: WeightRingLayout) -> str:
 
 
 def _fmt_state(s: StateBufferLayout) -> str:
+    # Keep the serialised attribute set the same for L1-resident slots;
+    # append storage only for DRAM-backed slots so host tooling can tell
+    # them apart from per-core resident state.
+    storage = (f', storage = "{s.spec.storage}"'
+               if s.spec.storage != "l1" else "")
     return (f'#tt_pk.state<name = "{s.spec.name}", '
             f'tile_count = {s.spec.tile_count}, dtype = "{s.spec.dtype}", '
-            f'shared_identity = "{s.spec.shared_identity}", '
+            f'shared_identity = "{s.spec.shared_identity}"{storage}, '
             f'cores = {_fmt_cores(s.cores)}>')
 
 

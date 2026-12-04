@@ -38,6 +38,16 @@ class Qwen36Config:
     num_gdn_layers: int
     num_attn_layers: int
 
+    # Attention / state sizing. `max_pos` is the longest sequence (prompt
+    # tokens + generation budget) one slot of the KV cache must hold;
+    # resident uses `max_len + 64` per request, the compiler takes it as
+    # a single scalar so the host's DRAM region = tile_count * ring_depth
+    # stays well defined. `kv_block` is the KV position tiles one
+    # attention worker streams per block (resident model.py KV_BLOCK),
+    # setting the L1 streaming window independent of context length.
+    max_pos: int = 2048
+    kv_block: int = 8
+
     @property
     def qkv_out(self) -> int:
         return self.head_dim * (self.num_q_heads + 2 * self.num_kv_heads)

@@ -309,6 +309,11 @@ def _check_l1_budget(
         for c in ring.cores:
             per_core[c] = per_core.get(c, 0) + bytes_each
     for state in states:
+        # DRAM-backed slots (KV cache, GDN recurrent S) do not add L1
+        # per core: the worker reaches them through the streaming CB
+        # that already paid its L1 bytes above.
+        if state.spec.storage != "l1":
+            continue
         bytes_each = state.spec.tile_count * _BF16_TILE_BYTES
         for c in state.cores:
             per_core[c] = per_core.get(c, 0) + bytes_each
