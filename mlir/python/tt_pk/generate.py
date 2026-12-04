@@ -228,7 +228,7 @@ def verify_structure(result: GenerationResult) -> None:
     for attr in ("tt_pk.mesh", "tt_pk.iter_count",
                  "tt_pk.node_iter_counts", "tt_pk.roles",
                  "tt_pk.cbs", "tt_pk.sems", "tt_pk.weight_rings",
-                 "tt_pk.state_buffers"):
+                 "tt_pk.state_buffers", "tt_pk.node_fidelities"):
         if attr not in mlir:
             raise VerifyError(f"{result.mlir_path}: missing {attr}")
 
