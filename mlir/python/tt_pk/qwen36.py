@@ -92,14 +92,22 @@ def qwen36_weight_rings(
     attn_o_tiles: int = 16,
     gdn_qkvzba_tiles: int = 32,
     gdn_conv_tiles: int = 4,
-    gdn_log_tiles: int = 2,
-    gdn_rms_tiles: int = 2,
+    gdn_a_tiles: int = 1,
+    gdn_b_tiles: int = 1,
+    gdn_z_tiles: int = 2,
     gdn_o_tiles: int = 16,
     mlp_gate_tiles: int = 16,
     mlp_up_tiles: int = 16,
     mlp_down_tiles: int = 16,
     stages: int = 3,
 ) -> Tuple[WeightRingSpec, ...]:
+    # Ring name == producing stream name == identifier the strategy's
+    # weight/activation split keys on. Every stream the GDN weight readers
+    # push (w_q_conv, w_k_conv, w_v_conv, w_a, w_b, w_z) must own a ring,
+    # otherwise its CB falls back to bf16 and _split_weight_act demotes
+    # the edge to an activation (depthwise_conv then picks the wrong
+    # operand). See qwen36_topology._GDN_WEIGHT_READERS for the stream
+    # names this must mirror.
     def ring(name: str, tile_count: int, nodes: Tuple[str, ...]) -> WeightRingSpec:
         return WeightRingSpec(
             name=name, stages=stages, tile_count=tile_count,
@@ -108,11 +116,12 @@ def qwen36_weight_rings(
         ring("attn_w_qkv", attn_qkv_tiles, ("qk",)),
         ring("attn_w_o", attn_o_tiles, ("concat_heads",)),
         ring("w_qkvzba", gdn_qkvzba_tiles, ("qkvzba_proj",)),
-        ring("w_conv_q", gdn_conv_tiles, ("q_conv",)),
-        ring("w_conv_k", gdn_conv_tiles, ("k_conv",)),
-        ring("w_conv_v", gdn_conv_tiles, ("v_conv",)),
-        ring("w_log", gdn_log_tiles, ("delta_rule",)),
-        ring("w_rms", gdn_rms_tiles, ("rms_norm_gated",)),
+        ring("w_q_conv", gdn_conv_tiles, ("q_conv",)),
+        ring("w_k_conv", gdn_conv_tiles, ("k_conv",)),
+        ring("w_v_conv", gdn_conv_tiles, ("v_conv",)),
+        ring("w_a", gdn_a_tiles, ("delta_rule",)),
+        ring("w_b", gdn_b_tiles, ("delta_rule",)),
+        ring("w_z", gdn_z_tiles, ("rms_norm_gated",)),
         ring("w_o", gdn_o_tiles, ("o_proj",)),
         ring("w_mlp_gate", mlp_gate_tiles, ("mlp_gate",)),
         ring("w_mlp_up", mlp_up_tiles, ("mlp_up",)),

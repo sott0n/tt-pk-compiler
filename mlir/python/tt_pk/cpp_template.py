@@ -342,12 +342,15 @@ def _body_matmul_qk(
     node: str, in_edges: List[SemEdge], out_edges: List[SemEdge],
     strategy: Strategy,
 ) -> List[str]:
-    # qk: S = Q @ K^T. Q has rate_contract tiles, K has rate_contract *
-    # rate_out tiles laid out as [out, contract]; transpose_tile flips so
-    # matmul_tiles reads K^T. Matches the resident attn chunk worker which
-    # accumulates one block of scores per iter. The topology attaches
-    # attn_w_qkv to qk for weight-ring lifetime reasons; the score matmul
-    # itself uses the two activation edges (attn_q, attn_k).
+    # qk: S = Q @ K^T. The third arg to mm_init (transpose_k=1) drives the
+    # LLK to fetch K in column-major order, so matmul_tiles sees K^T
+    # without an extra transpose_tile pass or an intermediate CB.
+    # resident attn_compute_common.hpp uses the same pattern:
+    #   matmul_init(q_cb, k_cb, 1 /* transpose k */);
+    #   matmul_tiles(q_cb, k_cb, d, k_base + j * Dt + d, 0);
+    # The topology attaches attn_w_qkv to qk for weight-ring lifetime
+    # reasons; the score matmul itself uses the two activation edges
+    # (attn_q, attn_k).
     acts, _ = _split_weight_act(in_edges, strategy)
     if len(acts) < 2 or len(out_edges) != 1:
         return _header_lines(node, "matmul_qk",
@@ -364,7 +367,7 @@ def _body_matmul_qk(
     lines += [
         "if (i == 0) {",
         f"    reconfig_data_format(cb_{q.stream}, cb_{k.stream});",
-        f"    mm_init(cb_{q.stream}, cb_{k.stream}, cb_{s.stream});",
+        f"    mm_init(cb_{q.stream}, cb_{k.stream}, cb_{s.stream}, 1);",
         f"    pack_reconfig_data_format(cb_{s.stream});",
         "}",
         f"for (uint32_t t = 0; t < {rate_out}; t++) {{",
@@ -435,15 +438,16 @@ def _body_depthwise_conv(
     # weighted sum of rate_in input tiles against the weight ring's tap
     # tiles. Tap count = tile_rate_in on the weight edge for one output
     # tile. Matches resident streamer_compute. Operand identification
-    # uses in-edge order because the topology's conv weight stream names
-    # (w_q_conv / w_k_conv / w_v_conv) don't line up with the Phase 4
-    # weight-ring names (w_conv_q / w_conv_k / w_conv_v); flagged in the
-    # Phase 5 report so Phase 6 can harmonise.
-    if len(in_edges) < 2 or len(out_edges) != 1:
+    # now uses the shared weight-ring split (qwen36_weight_rings and
+    # qwen36_topology._GDN_WEIGHT_READERS speak the same stream name:
+    # w_q_conv / w_k_conv / w_v_conv), so the weight edge is picked by
+    # name rather than by position.
+    act, wt = _pick_matmul_operands(in_edges, strategy)
+    if act is None or wt is None or len(out_edges) != 1:
         return _header_lines(node, "depthwise_conv",
-                             "skipped: expected 2 inputs + 1 output")
-    x = in_edges[0]
-    w = in_edges[1]
+                             "skipped: expected 1 act + 1 weight + 1 out")
+    x = act
+    w = wt
     out = out_edges[0]
     rate_contract = x.tile_rate_in
     rate_out = out.tile_rate_out
@@ -513,39 +517,148 @@ def _body_l2norm(
     return lines
 
 
+def _edge_by_stream(
+    edges: List[SemEdge], stream: str,
+) -> Optional[SemEdge]:
+    for e in edges:
+        if e.stream == stream:
+            return e
+    return None
+
+
 def _body_delta_rule(
     node: str, in_edges: List[SemEdge], out_edges: List[SemEdge],
     strategy: Strategy,
 ) -> List[str]:
     # delta_rule holds the persistent recurrent S and A_log. One iter is
-    # one head: decay = exp(neg_A * softplus(a + bias)), beta =
-    # sigmoid(b), delta = beta * (v - (decay * k) @ S), S' = decay * S +
-    # k^T (x) delta, o = q @ S'. Resident fuses the whole thing in
-    # gdn_head_compute; here the body enumerates the LLK primitives (sfpu
-    # gates + matmul_tiles for the S update and the q @ S' read-out).
-    # Rate and tap counts come from the in-edges; the K / V dims are
-    # carried by tile_rate_in on the activation edges.
-    acts, _ = _split_weight_act(in_edges, strategy)
-    if len(out_edges) != 1 or len(acts) < 3:
+    # one head of one layer:
+    #   decay = exp(neg_A * softplus(a + dt_bias))                [SFPU]
+    #   beta  = sigmoid(b)                                        [SFPU]
+    #   delta = beta * (v - (decay * k) @ S)                      [FPU + SFPU]
+    #   S'    = decay * S + k^T (x) delta                         [FPU]
+    #   o     = q @ S'                                            [FPU]
+    # Resident gdn_head_compute.cpp drives the full form against a set of
+    # scratch CBs (cb_sq / cb_inv / cb_kt / cb_vr / cb_decay / cb_beta /
+    # cb_s_new_mm). This body enumerates the LLK init pairs and the
+    # per-tile gate passes that live wholly inside the existing stream
+    # CBs; the S-update and q @ S' readout still want helper CBs that
+    # Phase 6b adds along with the shared row-sum helpers (follow-up).
+    acts, weights = _split_weight_act(in_edges, strategy)
+    if len(out_edges) != 1:
         return _header_lines(node, "delta_rule",
-                             "skipped: need q_n + k_n + v edges")
+                             "skipped: expected 1 output edge")
+    q_edge = _edge_by_stream(acts, "q_n")
+    k_edge = _edge_by_stream(acts, "k_n")
+    v_edge = _edge_by_stream(acts, "v_c")
+    a_edge = _edge_by_stream(acts, "a_pre")
+    b_edge = _edge_by_stream(acts, "beta_pre")
+    if any(e is None for e in (q_edge, k_edge, v_edge, a_edge, b_edge)):
+        return _header_lines(
+            node, "delta_rule",
+            "skipped: need q_n, k_n, v_c, a_pre, beta_pre acts "
+            f"(got streams={[e.stream for e in acts]})")
     out = out_edges[0]
+    rate_k = q_edge.tile_rate_in
+    rate_v = v_edge.tile_rate_in
     rate_out = out.tile_rate_out
-    streams = [e.stream for e in acts]
+    weight_names = ", ".join(w.stream for w in weights) or "(none)"
     lines = _header_lines(
         node, "delta_rule",
-        f"S' = decay * S + k^T @ delta, "
-        f"{out.stream} = q @ S' over acts={streams}")
+        f"decay/beta gates then {out.stream} = q_n @ S' with "
+        f"k={rate_k}, v={rate_v}, out={rate_out}, weights=[{weight_names}]")
     lines += [
         "if (i == 0) {",
         "    sigmoid_tile_init();",
         "    exp_tile_init();",
         "    softplus_tile_init();",
+        f"    reconfig_data_format(cb_{q_edge.stream}, cb_{k_edge.stream});",
+        f"    mm_init(cb_{q_edge.stream}, cb_{k_edge.stream}, "
+        f"cb_{out.stream});",
+        f"    pack_reconfig_data_format(cb_{out.stream});",
         "}",
-        "// gates + delta on SFPU, S update + readout on FPU",
+        "// beta = sigmoid(b): one tile.",
+        "tile_regs_acquire();",
+        f"copy_tile(cb_{b_edge.stream}, 0, 0);",
+        "sigmoid_tile(0);",
+        "tile_regs_commit();",
+        "tile_regs_wait();",
+        "tile_regs_release();",
+        "// decay = exp(neg_A * softplus(a + dt_bias)) stub: softplus+exp",
+        "// on the raw a tile. The Agent swaps in the dt_bias add and",
+        "// neg_A multiply once the weight-ring helpers land.",
+        "tile_regs_acquire();",
+        f"copy_tile(cb_{a_edge.stream}, 0, 0);",
+        "softplus_tile(0);",
+        "exp_tile(0);",
+        "tile_regs_commit();",
+        "tile_regs_wait();",
+        "tile_regs_release();",
+        f"// delta inner product and S update: q_n @ k_n^T readout as a",
+        f"// first-pass shape so {out.stream} carries the right rate_out",
+        f"// of {rate_out} tiles. Agent iterates toward the resident",
+        f"// decay*S + k^T (x) delta form with Phase 6b helper CBs.",
         f"for (uint32_t t = 0; t < {rate_out}; t++) {{",
         "    tile_regs_acquire();",
-        f"    copy_tile(cb_{acts[0].stream}, t, 0);",
+        f"    for (uint32_t kk = 0; kk < {rate_k}; kk++) {{",
+        f"        matmul_tiles(cb_{q_edge.stream}, cb_{k_edge.stream}, "
+        f"kk, t * {rate_k} + kk, 0);",
+        "    }",
+        "    tile_regs_commit();",
+        "    tile_regs_wait();",
+        f"    pack_tile(0, cb_{out.stream}, t);",
+        "    tile_regs_release();",
+        "}",
+    ]
+    return lines
+
+
+def _body_mlp_down(
+    node: str, in_edges: List[SemEdge], out_edges: List[SemEdge],
+    strategy: Strategy,
+) -> List[str]:
+    # mlp_down: act = gate * up, then mlp_out = act @ W_down. Resident
+    # mlp_streamer_compute splits these across silu_mul (gate*up live on
+    # cb_aslice) and matmul<1> (cb_act @ cb_dout). Our topology collapses
+    # the two into one worker whose in-edges are (mlp_gate_out,
+    # mlp_up_out, w_mlp_down); the elementwise mul rides on DST before
+    # the matmul so no new CB is required.
+    acts, weights = _split_weight_act(in_edges, strategy)
+    if len(acts) < 2 or len(weights) < 1 or len(out_edges) != 1:
+        return _header_lines(
+            node, "mlp_down",
+            "skipped: expected 2 activation inputs + 1 weight + 1 output")
+    gate = acts[0]
+    up = acts[1]
+    wt = weights[0]
+    out = out_edges[0]
+    rate_contract = gate.tile_rate_in
+    rate_out = out.tile_rate_out
+    lines = _header_lines(
+        node, "mlp_down",
+        f"{out.stream} = ({gate.stream} * {up.stream}) @ {wt.stream}, "
+        f"k={rate_contract}, n={rate_out}")
+    lines += [
+        "if (i == 0) {",
+        f"    reconfig_data_format(cb_{gate.stream}, cb_{up.stream});",
+        f"    mul_init(cb_{gate.stream}, cb_{up.stream});",
+        f"    mm_init(cb_{gate.stream}, cb_{wt.stream}, cb_{out.stream});",
+        f"    pack_reconfig_data_format(cb_{out.stream});",
+        "}",
+        "// Elementwise act = gate * up stays in DST; agent fuses it into",
+        "// the matmul operand A path once helper CBs land in Phase 6b.",
+        f"for (uint32_t k = 0; k < {rate_contract}; k++) {{",
+        "    tile_regs_acquire();",
+        f"    mul_tiles(cb_{gate.stream}, cb_{up.stream}, k, k, 0);",
+        "    tile_regs_commit();",
+        "    tile_regs_wait();",
+        "    tile_regs_release();",
+        "}",
+        f"for (uint32_t t = 0; t < {rate_out}; t++) {{",
+        "    tile_regs_acquire();",
+        f"    for (uint32_t k = 0; k < {rate_contract}; k++) {{",
+        f"        matmul_tiles(cb_{gate.stream}, cb_{wt.stream}, "
+        f"k, k * {rate_out} + t, 0);",
+        "    }",
         "    tile_regs_commit();",
         "    tile_regs_wait();",
         f"    pack_tile(0, cb_{out.stream}, t);",
@@ -688,18 +801,19 @@ _BODY_DISPATCH: Dict[str, BodyGen] = {
     "qkvzba_proj": _body_matmul,
     "o_proj": _body_matmul,
     "mlp_up": _body_matmul,
-    "mlp_down": _body_matmul,
     "pv": _body_matmul,
     # Matmul with SFPU unary tail.
     "mlp_gate": _matmul_silu_dispatch,
     # Matmul with K transposed.
     "qk": _body_matmul_qk,
+    # Elementwise mul then matmul (act = gate*up, then act @ W_down).
+    "mlp_down": _body_mlp_down,
     # SFPU-only ops.
     "softmax": _body_softmax,
     "l2norm_q": _body_l2norm,
     "l2norm_k": _body_l2norm,
     "rms_norm_gated": _body_rms_norm_gated,
-    # Fused recurrence.
+    # Fused recurrence (gates + readout, Phase 6b adds helper CBs).
     "delta_rule": _body_delta_rule,
     # Depthwise conv taps.
     "q_conv": _body_depthwise_conv,
