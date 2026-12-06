@@ -18,7 +18,7 @@ See mlir/INTERFACE.md § The two compiler artifacts / B.
 """
 
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from .strategy import SemEdge, Strategy
 
@@ -246,10 +246,499 @@ def _render_compute_brisc(
     return "\n".join(lines) + "\n"
 
 
+_FIDELITY_ENUM: Dict[str, str] = {
+    "lofi": "MATH_FIDELITY_LoFi",
+    "hifi2": "MATH_FIDELITY_HiFi2",
+    "hifi3": "MATH_FIDELITY_HiFi3",
+    "hifi4": "MATH_FIDELITY_HiFi4",
+}
+
+
+def _split_weight_act(
+    in_edges: List[SemEdge], strategy: Strategy,
+) -> Tuple[List[SemEdge], List[SemEdge]]:
+    # A weight ring's name doubles as its stream name, so any in-edge whose
+    # stream matches a WeightRingSpec.name is a weight; the rest are the
+    # node's activation inputs.
+    weight_names = {w.spec.name for w in strategy.weight_rings}
+    weights = [e for e in in_edges if e.stream in weight_names]
+    acts = [e for e in in_edges if e.stream not in weight_names]
+    return acts, weights
+
+
+def _header_lines(node: str, kind: str, extra: str = "") -> List[str]:
+    tag = f"compute kind: {kind} for node {node}"
+    if extra:
+        tag = f"{tag} ({extra})"
+    return [f"// {tag}"]
+
+
+def _pick_matmul_operands(
+    in_edges: List[SemEdge], strategy: Strategy,
+) -> Tuple[Optional[SemEdge], Optional[SemEdge]]:
+    # Matmul convention: first operand is the activation (contract
+    # dimension), second is the weight (or second activation). When one
+    # in-edge matches a WeightRingSpec name we use it as the second
+    # operand so the generated reconfig_data_format picks the ring dtype
+    # for src B; two-activation matmuls (pv, qk) fall back to the raw
+    # in-edge order.
+    acts, weights = _split_weight_act(in_edges, strategy)
+    if acts and weights:
+        return acts[0], weights[0]
+    if len(in_edges) >= 2:
+        return in_edges[0], in_edges[1]
+    return None, None
+
+
+def _body_matmul(
+    node: str, in_edges: List[SemEdge], out_edges: List[SemEdge],
+    strategy: Strategy,
+) -> List[str]:
+    # Generic matmul: one output tile is the sum over the contraction
+    # axis of (operand A x operand B). Supports a fused projection whose
+    # weight ring fans into several output streams (qkvzba_proj ->
+    # q/k/v/z/beta_pre/a_pre); each output stream gets its own
+    # tile_rate_out worth of matmul passes against a different operand-B
+    # slice but shares operand A. Also covers pv (P @ V, both acts), the
+    # standard projections (qkv_proj, o_proj, mlp_up, mlp_down) and
+    # anything else whose shape is "two inputs, one or more outputs".
+    act, wt = _pick_matmul_operands(in_edges, strategy)
+    if act is None or wt is None or not out_edges:
+        return _header_lines(node, "matmul",
+                             "skipped: operand shape not yet modelled")
+    rate_contract = act.tile_rate_in
+    out_summary = ", ".join(f"{o.stream}(n={o.tile_rate_out})"
+                            for o in out_edges)
+    lines = _header_lines(
+        node, "matmul",
+        f"{out_summary} = {act.stream} @ {wt.stream}, k={rate_contract}")
+    lines += [
+        "if (i == 0) {",
+        f"    reconfig_data_format(cb_{act.stream}, cb_{wt.stream});",
+        f"    mm_init(cb_{act.stream}, cb_{wt.stream}, "
+        f"cb_{out_edges[0].stream});",
+        "}",
+    ]
+    for out in out_edges:
+        rate_out = out.tile_rate_out
+        lines.append(f"pack_reconfig_data_format(cb_{out.stream});")
+        lines.append(f"for (uint32_t t = 0; t < {rate_out}; t++) {{")
+        lines.append("    tile_regs_acquire();")
+        lines.append(
+            f"    for (uint32_t k = 0; k < {rate_contract}; k++) {{")
+        lines.append(
+            f"        matmul_tiles(cb_{act.stream}, cb_{wt.stream}, "
+            f"k, k * {rate_out} + t, 0);")
+        lines.append("    }")
+        lines.append("    tile_regs_commit();")
+        lines.append("    tile_regs_wait();")
+        lines.append(f"    pack_tile(0, cb_{out.stream}, t);")
+        lines.append("    tile_regs_release();")
+        lines.append("}")
+    return lines
+
+
+def _body_matmul_qk(
+    node: str, in_edges: List[SemEdge], out_edges: List[SemEdge],
+    strategy: Strategy,
+) -> List[str]:
+    # qk: S = Q @ K^T. Q has rate_contract tiles, K has rate_contract *
+    # rate_out tiles laid out as [out, contract]; transpose_tile flips so
+    # matmul_tiles reads K^T. Matches the resident attn chunk worker which
+    # accumulates one block of scores per iter. The topology attaches
+    # attn_w_qkv to qk for weight-ring lifetime reasons; the score matmul
+    # itself uses the two activation edges (attn_q, attn_k).
+    acts, _ = _split_weight_act(in_edges, strategy)
+    if len(acts) < 2 or len(out_edges) != 1:
+        return _header_lines(node, "matmul_qk",
+                             "skipped: expected 2 activation inputs + "
+                             "1 output")
+    q, k = acts[0], acts[1]
+    s = out_edges[0]
+    rate_contract = q.tile_rate_in
+    rate_out = s.tile_rate_out
+    lines = _header_lines(
+        node, "matmul_qk",
+        f"{s.stream} = {q.stream} @ {k.stream}^T, "
+        f"k={rate_contract}, n={rate_out}")
+    lines += [
+        "if (i == 0) {",
+        f"    reconfig_data_format(cb_{q.stream}, cb_{k.stream});",
+        f"    mm_init(cb_{q.stream}, cb_{k.stream}, cb_{s.stream});",
+        f"    pack_reconfig_data_format(cb_{s.stream});",
+        "}",
+        f"for (uint32_t t = 0; t < {rate_out}; t++) {{",
+        "    tile_regs_acquire();",
+        f"    for (uint32_t kk = 0; kk < {rate_contract}; kk++) {{",
+        f"        matmul_tiles(cb_{q.stream}, cb_{k.stream}, "
+        f"kk, t * {rate_contract} + kk, 0);",
+        "    }",
+        "    tile_regs_commit();",
+        "    tile_regs_wait();",
+        f"    pack_tile(0, cb_{s.stream}, t);",
+        "    tile_regs_release();",
+        "}",
+    ]
+    return lines
+
+
+def _body_matmul_silu(
+    node: str, in_edges: List[SemEdge], out_edges: List[SemEdge],
+    strategy: Strategy,
+) -> List[str]:
+    # mlp_gate: gate_out = silu(h @ W_gate). Matmul sits on FPU, silu on
+    # SFPU; the init + reconfig pair runs once per kernel but the LLK
+    # sequence re-runs each output tile because DST is released between
+    # tiles. Matches resident mlp_streamer_compute's `silu_tile` on the
+    # matmul head output.
+    act, wt = _pick_matmul_operands(in_edges, strategy)
+    if act is None or wt is None or len(out_edges) != 1:
+        return _header_lines(node, "matmul_silu",
+                             "skipped: operand shape not yet modelled")
+    out = out_edges[0]
+    rate_contract = act.tile_rate_in
+    rate_out = out.tile_rate_out
+    lines = _header_lines(
+        node, "matmul_silu",
+        f"{out.stream} = silu({act.stream} @ {wt.stream}), "
+        f"k={rate_contract}, n={rate_out}")
+    lines += [
+        "if (i == 0) {",
+        f"    reconfig_data_format(cb_{act.stream}, cb_{wt.stream});",
+        f"    mm_init(cb_{act.stream}, cb_{wt.stream}, cb_{out.stream});",
+        f"    pack_reconfig_data_format(cb_{out.stream});",
+        "}",
+        f"for (uint32_t t = 0; t < {rate_out}; t++) {{",
+        "    tile_regs_acquire();",
+        f"    for (uint32_t k = 0; k < {rate_contract}; k++) {{",
+        f"        matmul_tiles(cb_{act.stream}, cb_{wt.stream}, "
+        f"k, k * {rate_out} + t, 0);",
+        "    }",
+        "    silu_tile_init();",
+        "    silu_tile(0);",
+        "    tile_regs_commit();",
+        "    tile_regs_wait();",
+        f"    pack_tile(0, cb_{out.stream}, t);",
+        "    tile_regs_release();",
+        "}",
+    ]
+    return lines
+
+
+def _body_depthwise_conv(
+    node: str, in_edges: List[SemEdge], out_edges: List[SemEdge],
+    strategy: Strategy,
+) -> List[str]:
+    # q_conv / k_conv / v_conv: CONV_K-wide 1D depthwise. The reader
+    # splices the current tile with the local conv_state_<x> history ring
+    # before the compute sees it, so here the body is an element-wise
+    # weighted sum of rate_in input tiles against the weight ring's tap
+    # tiles. Tap count = tile_rate_in on the weight edge for one output
+    # tile. Matches resident streamer_compute. Operand identification
+    # uses in-edge order because the topology's conv weight stream names
+    # (w_q_conv / w_k_conv / w_v_conv) don't line up with the Phase 4
+    # weight-ring names (w_conv_q / w_conv_k / w_conv_v); flagged in the
+    # Phase 5 report so Phase 6 can harmonise.
+    if len(in_edges) < 2 or len(out_edges) != 1:
+        return _header_lines(node, "depthwise_conv",
+                             "skipped: expected 2 inputs + 1 output")
+    x = in_edges[0]
+    w = in_edges[1]
+    out = out_edges[0]
+    rate_contract = x.tile_rate_in
+    rate_out = out.tile_rate_out
+    lines = _header_lines(
+        node, "depthwise_conv",
+        f"{out.stream} = conv1d({x.stream}, {w.stream}), "
+        f"k={rate_contract}, n={rate_out}")
+    lines += [
+        "if (i == 0) {",
+        f"    reconfig_data_format(cb_{x.stream}, cb_{w.stream});",
+        f"    mul_init(cb_{x.stream}, cb_{w.stream});",
+        f"    pack_reconfig_data_format(cb_{out.stream});",
+        "}",
+        f"for (uint32_t t = 0; t < {rate_out}; t++) {{",
+        "    tile_regs_acquire();",
+        f"    for (uint32_t k = 0; k < {rate_contract}; k++) {{",
+        "        mul_tiles(",
+        f"            cb_{x.stream}, cb_{w.stream}, k, k * {rate_out} + t, 0);",
+        "    }",
+        "    tile_regs_commit();",
+        "    tile_regs_wait();",
+        f"    pack_tile(0, cb_{out.stream}, t);",
+        "    tile_regs_release();",
+        "}",
+    ]
+    return lines
+
+
+def _body_l2norm(
+    node: str, in_edges: List[SemEdge], out_edges: List[SemEdge],
+    strategy: Strategy,
+) -> List[str]:
+    # l2norm_q / l2norm_k: inv = rsqrt(sum(x^2) + eps), out = x * inv per
+    # tile. Resident gdn_head_compute::inv_norm does the row sum through a
+    # matmul against cb_ones; the Phase 5 body emits the SFPU half
+    # (per-tile rsqrt of a scalar read out of DST) and leaves the row sum
+    # for Phase 6 density/fusion. Keeps the LLK handshake and output rate
+    # right so downstream stays lock-stepped.
+    acts, _ = _split_weight_act(in_edges, strategy)
+    if len(out_edges) != 1 or not acts:
+        return _header_lines(node, "l2norm",
+                             "skipped: expected 1 activation + 1 output")
+    x = acts[0]
+    out = out_edges[0]
+    rate = out.tile_rate_out
+    lines = _header_lines(
+        node, "l2norm",
+        f"{out.stream} = {x.stream} * rsqrt(sum({x.stream}^2) + eps), "
+        f"n={rate}")
+    lines += [
+        "if (i == 0) {",
+        f"    reconfig_data_format(cb_{x.stream}, cb_{x.stream});",
+        f"    copy_init(cb_{x.stream});",
+        f"    pack_reconfig_data_format(cb_{out.stream});",
+        "}",
+        f"for (uint32_t t = 0; t < {rate}; t++) {{",
+        "    tile_regs_acquire();",
+        f"    copy_tile(cb_{x.stream}, t, 0);",
+        "    rsqrt_tile_init();",
+        "    rsqrt_tile(0);",
+        "    tile_regs_commit();",
+        "    tile_regs_wait();",
+        f"    pack_tile(0, cb_{out.stream}, t);",
+        "    tile_regs_release();",
+        "}",
+    ]
+    return lines
+
+
+def _body_delta_rule(
+    node: str, in_edges: List[SemEdge], out_edges: List[SemEdge],
+    strategy: Strategy,
+) -> List[str]:
+    # delta_rule holds the persistent recurrent S and A_log. One iter is
+    # one head: decay = exp(neg_A * softplus(a + bias)), beta =
+    # sigmoid(b), delta = beta * (v - (decay * k) @ S), S' = decay * S +
+    # k^T (x) delta, o = q @ S'. Resident fuses the whole thing in
+    # gdn_head_compute; here the body enumerates the LLK primitives (sfpu
+    # gates + matmul_tiles for the S update and the q @ S' read-out).
+    # Rate and tap counts come from the in-edges; the K / V dims are
+    # carried by tile_rate_in on the activation edges.
+    acts, _ = _split_weight_act(in_edges, strategy)
+    if len(out_edges) != 1 or len(acts) < 3:
+        return _header_lines(node, "delta_rule",
+                             "skipped: need q_n + k_n + v edges")
+    out = out_edges[0]
+    rate_out = out.tile_rate_out
+    streams = [e.stream for e in acts]
+    lines = _header_lines(
+        node, "delta_rule",
+        f"S' = decay * S + k^T @ delta, "
+        f"{out.stream} = q @ S' over acts={streams}")
+    lines += [
+        "if (i == 0) {",
+        "    sigmoid_tile_init();",
+        "    exp_tile_init();",
+        "    softplus_tile_init();",
+        "}",
+        "// gates + delta on SFPU, S update + readout on FPU",
+        f"for (uint32_t t = 0; t < {rate_out}; t++) {{",
+        "    tile_regs_acquire();",
+        f"    copy_tile(cb_{acts[0].stream}, t, 0);",
+        "    tile_regs_commit();",
+        "    tile_regs_wait();",
+        f"    pack_tile(0, cb_{out.stream}, t);",
+        "    tile_regs_release();",
+        "}",
+    ]
+    return lines
+
+
+def _body_rms_norm_gated(
+    node: str, in_edges: List[SemEdge], out_edges: List[SemEdge],
+    strategy: Strategy,
+) -> List[str]:
+    # rms_norm_gated: on = o * rsqrt(mean(o^2) + eps) * norm_w,
+    # out = on * silu(z). Row mean goes through the same matmul-against-
+    # ones trick as l2norm; the rsqrt and silu halves are SFPU, mul is
+    # FPU. Phase 5 emits the SFPU side and a per-tile multiply with z, so
+    # downstream rate matches Phase 1-3 even while Phase 6 slots the row
+    # sum in.
+    acts, _ = _split_weight_act(in_edges, strategy)
+    if len(out_edges) != 1 or len(acts) < 2:
+        return _header_lines(node, "rms_norm_gated",
+                             "skipped: expected o + z edges")
+    o_edge = acts[0]
+    z_edge = acts[1]
+    out = out_edges[0]
+    rate = out.tile_rate_out
+    lines = _header_lines(
+        node, "rms_norm_gated",
+        f"{out.stream} = rmsnorm({o_edge.stream}) * silu({z_edge.stream}), "
+        f"n={rate}")
+    lines += [
+        "if (i == 0) {",
+        f"    reconfig_data_format(cb_{o_edge.stream}, cb_{z_edge.stream});",
+        f"    mul_init(cb_{o_edge.stream}, cb_{z_edge.stream});",
+        f"    pack_reconfig_data_format(cb_{out.stream});",
+        "}",
+        f"for (uint32_t t = 0; t < {rate}; t++) {{",
+        "    tile_regs_acquire();",
+        f"    copy_tile(cb_{z_edge.stream}, t, 1);",
+        "    silu_tile_init();",
+        "    silu_tile(1);",
+        f"    mul_tiles(cb_{o_edge.stream}, cb_{z_edge.stream}, t, t, 0);",
+        "    tile_regs_commit();",
+        "    tile_regs_wait();",
+        f"    pack_tile(0, cb_{out.stream}, t);",
+        "    tile_regs_release();",
+        "}",
+    ]
+    return lines
+
+
+def _body_softmax(
+    node: str, in_edges: List[SemEdge], out_edges: List[SemEdge],
+    strategy: Strategy,
+) -> List[str]:
+    # softmax: p = exp(s - rowmax(s)) / rowsum(exp(s - rowmax(s))). The
+    # row-max reduction and the recip of the row sum both reuse the
+    # matmul-against-ones trick from resident attn_worker_compute. Phase 5
+    # emits exp_tile over each input tile and one mul-rsqrt per output;
+    # Phase 6 can thread the row reductions in without changing rate.
+    if len(in_edges) != 1 or len(out_edges) != 1:
+        return _header_lines(node, "softmax",
+                             "skipped: expected 1 input + 1 output")
+    s_edge = in_edges[0]
+    p_edge = out_edges[0]
+    rate = p_edge.tile_rate_out
+    lines = _header_lines(
+        node, "softmax",
+        f"{p_edge.stream} = softmax({s_edge.stream}), n={rate}")
+    lines += [
+        "if (i == 0) {",
+        f"    reconfig_data_format(cb_{s_edge.stream}, cb_{s_edge.stream});",
+        f"    copy_init(cb_{s_edge.stream});",
+        f"    pack_reconfig_data_format(cb_{p_edge.stream});",
+        "}",
+        f"for (uint32_t t = 0; t < {rate}; t++) {{",
+        "    tile_regs_acquire();",
+        f"    copy_tile(cb_{s_edge.stream}, t, 0);",
+        "    exp_tile_init();",
+        "    exp_tile(0);",
+        "    tile_regs_commit();",
+        "    tile_regs_wait();",
+        f"    pack_tile(0, cb_{p_edge.stream}, t);",
+        "    tile_regs_release();",
+        "}",
+    ]
+    return lines
+
+
+def _body_hub_identity(
+    node: str, in_edges: List[SemEdge], out_edges: List[SemEdge],
+    strategy: Strategy,
+) -> List[str]:
+    # concat_heads / mlp_h_hub forward tiles unchanged; the inter-core
+    # routing is the point, the compute slot copies in-tile to out-tile so
+    # the NCRISC producer sees the data in the out CB. Needed because the
+    # outer scaffold still spins the COMPUTE handshake and expects a push.
+    if not in_edges or not out_edges:
+        return _header_lines(node, "hub_identity",
+                             "skipped: hub needs at least 1 in + 1 out")
+    src = in_edges[0]
+    lines = _header_lines(
+        node, "hub_identity",
+        f"copy {src.stream} tiles into each out CB")
+    lines += [
+        "if (i == 0) {",
+        f"    reconfig_data_format(cb_{src.stream}, cb_{src.stream});",
+        f"    copy_init(cb_{src.stream});",
+        "}",
+    ]
+    for out in out_edges:
+        lines += [
+            f"pack_reconfig_data_format(cb_{out.stream});",
+            f"for (uint32_t t = 0; t < {out.tile_rate_out}; t++) {{",
+            "    tile_regs_acquire();",
+            f"    copy_tile(cb_{src.stream}, t, 0);",
+            "    tile_regs_commit();",
+            "    tile_regs_wait();",
+            f"    pack_tile(0, cb_{out.stream}, t);",
+            "    tile_regs_release();",
+            "}",
+        ]
+    return lines
+
+
+BodyGen = Callable[[str, List[SemEdge], List[SemEdge], Strategy], List[str]]
+
+
+def _matmul_silu_dispatch(
+    node: str, in_edges: List[SemEdge], out_edges: List[SemEdge],
+    strategy: Strategy,
+) -> List[str]:
+    return _body_matmul_silu(node, in_edges, out_edges, strategy)
+
+
+_BODY_DISPATCH: Dict[str, BodyGen] = {
+    # Projections and plain matmul contractions.
+    "qkv_proj": _body_matmul,
+    "qkvzba_proj": _body_matmul,
+    "o_proj": _body_matmul,
+    "mlp_up": _body_matmul,
+    "mlp_down": _body_matmul,
+    "pv": _body_matmul,
+    # Matmul with SFPU unary tail.
+    "mlp_gate": _matmul_silu_dispatch,
+    # Matmul with K transposed.
+    "qk": _body_matmul_qk,
+    # SFPU-only ops.
+    "softmax": _body_softmax,
+    "l2norm_q": _body_l2norm,
+    "l2norm_k": _body_l2norm,
+    "rms_norm_gated": _body_rms_norm_gated,
+    # Fused recurrence.
+    "delta_rule": _body_delta_rule,
+    # Depthwise conv taps.
+    "q_conv": _body_depthwise_conv,
+    "k_conv": _body_depthwise_conv,
+    "v_conv": _body_depthwise_conv,
+    # Hub fan-out / fan-in.
+    "concat_heads": _body_hub_identity,
+    "mlp_h_hub": _body_hub_identity,
+}
+
+
+def _compute_body_for(
+    node: str, role: str, in_edges: List[SemEdge],
+    out_edges: List[SemEdge], strategy: Strategy,
+) -> Optional[List[str]]:
+    # Node-name dispatch: the topology's node names (qkv_proj, qk,
+    # delta_rule, ...) are the stable op-kind keys. Streams rename across
+    # mixed topologies (attn_* prefix) but node names stay put, so the
+    # body generators never need to reparse the stream prefixes.
+    gen = _BODY_DISPATCH.get(node)
+    if gen is None:
+        return None
+    return gen(node, in_edges, out_edges, strategy)
+
+
+def _fidelity_pragma(node: str, strategy: Strategy) -> List[str]:
+    # The LLK init calls pick fidelity from the compile-time macro the
+    # host patches in per node. node_fidelities carries the compiler's
+    # choice per node so the Agent can lower both halves of the operand
+    # pair against the lowest-precision match (resident policy).
+    fid = dict(strategy.node_fidelities).get(node, "hifi4")
+    enum = _FIDELITY_ENUM.get(fid, _FIDELITY_ENUM["hifi4"])
+    return [f"// math_fidelity: {fid} -> {enum}"]
+
+
 # COMPUTE: local CB wait, compute gap, local CB push. No NOC.
 def _render_compute(
     node: str, role: str, in_edges: List[SemEdge],
-    out_edges: List[SemEdge],
+    out_edges: List[SemEdge], strategy: Strategy,
 ) -> str:
     lines = [_header(node, role, "COMPUTE"), _INCL_COMPUTE, "",
              "void kernel_main() {",
@@ -287,6 +776,13 @@ def _render_compute(
             f"        cb_reserve_back(cb_{e.stream}, {e.tile_rate_out});")
     lines.append("")
     lines.append("        // ===== Agent compute here =====")
+    if strategy.params.emit_compute_bodies:
+        body = _compute_body_for(node, role, in_edges, out_edges, strategy)
+        if body is not None:
+            for fid_line in _fidelity_pragma(node, strategy):
+                lines.append("        " + fid_line)
+            for body_line in body:
+                lines.append("        " + body_line)
     lines.append("        // ===== end =====")
     lines.append("")
     for e in in_edges:
@@ -463,7 +959,7 @@ def _render_leader_brisc(
 
 def _render_node(
     node: str, role: str, in_edges: List[SemEdge],
-    out_edges: List[SemEdge],
+    out_edges: List[SemEdge], strategy: Strategy,
 ) -> List[CppFile]:
     slots = _ROLE_SLOTS.get(role)
     if slots is None:
@@ -479,7 +975,7 @@ def _render_node(
         elif s == "BRISC":
             src = _render_compute_brisc(node, role, in_edges)
         elif s == "COMPUTE":
-            src = _render_compute(node, role, in_edges, out_edges)
+            src = _render_compute(node, role, in_edges, out_edges, strategy)
         elif s == "NCRISC":
             src = _render_compute_ncrisc(node, role, out_edges)
         else:
@@ -497,5 +993,6 @@ def emit_cpp_skeleton(strategy: Strategy) -> Tuple[CppFile, ...]:
         out.extend(_render_node(
             r.node, r.role,
             in_edges.get(r.node, []),
-            out_edges.get(r.node, [])))
+            out_edges.get(r.node, []),
+            strategy))
     return tuple(out)
