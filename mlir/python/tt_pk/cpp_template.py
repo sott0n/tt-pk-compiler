@@ -175,9 +175,14 @@ def _render_streamer_brisc(node: str, out_edges: List[SemEdge]) -> str:
 
 # BRISC on a compute node: upstream producer bumps the arrival sem once
 # per tile it pushes; this BRISC waits for tile_rate_in tiles then bumps
-# the local CB so COMPUTE's cb_wait_front sees them all.
+# the local CB so COMPUTE's cb_wait_front sees them all. Shrink streams
+# switch to a per-tile inner loop: CB holds only ring_depth<<rate_in
+# slots, so BRISC must reserve-push-and-ack one tile at a time and bump
+# the producer's back-sem as each slot frees. Non-shrink burst edges
+# still land here in bulk because their CB is sized to hold K tiles.
 def _render_compute_brisc(
-    node: str, role: str, in_edges: List[SemEdge]
+    node: str, role: str, in_edges: List[SemEdge],
+    strategy: Strategy,
 ) -> str:
     lines = [_header(node, role, "BRISC"), _INCL_DATAFLOW, "",
              "void kernel_main() {",
@@ -216,6 +221,43 @@ def _render_compute_brisc(
     lines.append("")
     lines.append("    for (uint32_t i = 0; i < iters; i++) {")
     for e in in_edges:
+        if _is_shrink_stream(e.stream, strategy):
+            # Shrink stream: CB holds ring_depth<<rate_in slots so the
+            # bulk form deadlocks at cb_reserve_back. The per-tile form
+            # reserves one slot at a time; cb_reserve_back(cb, 1)
+            # blocks until COMPUTE has popped the slot this tile will
+            # overwrite, then the back-sem inc tells the upstream
+            # NCRISC its slot is free so the producer can write and
+            # bump sem_in — the sem_in wait must come after that inc
+            # or the producer's own back-sem check keeps both sides
+            # blocked on each other.
+            lines.append(
+                f"        for (uint32_t k = 0; k < {e.tile_rate_in}; "
+                f"k++) {{")
+            lines.append(
+                f"            uint32_t tile_idx_{e.stream} = "
+                f"i * {e.tile_rate_in} + k;")
+            lines.append(
+                f"            cb_reserve_back(cb_{e.stream}, 1);")
+            lines.append(
+                f"            if (tile_idx_{e.stream} >= "
+                f"{e.ring_depth}) {{")
+            lines.append(
+                f"                uint64_t sem_back = get_noc_addr(")
+            lines.append(
+                f"                    {e.stream}_src_x, "
+                f"{e.stream}_src_y, "
+                f"{e.stream}_src_sem_back_addr);")
+            lines.append(
+                f"                noc_semaphore_inc(sem_back, 1);")
+            lines.append("            }")
+            lines.append(
+                f"            noc_semaphore_wait_min(sem_{e.stream}_in, "
+                f"tile_idx_{e.stream} + 1);")
+            lines.append(
+                f"            cb_push_back(cb_{e.stream}, 1);")
+            lines.append("        }")
+            continue
         lines.append(
             f"        noc_semaphore_wait_min(sem_{e.stream}_in, "
             f"(i + 1) * {e.tile_rate_in});")
@@ -266,6 +308,42 @@ def _split_weight_act(
     return acts, weights
 
 
+# Compute nodes whose body knows the per-tile protocol for an
+# activation in-edge (per-k cb_wait_front/cb_pop_front) and, for
+# shrink-sized out-edges, per-t cb_reserve_back/cb_push_back. Non-matmul
+# bodies keep the bulk compute-shell wait/pop even when the stream is
+# globally marked burst, because their bodies never learned to split
+# per iteration.
+_BURST_AWARE_NODES = frozenset({
+    "qkvzba_proj", "qkv_proj", "o_proj",
+    "mlp_gate", "mlp_up", "mlp_down",
+})
+
+
+def _in_edge_body_owns(
+    edge: SemEdge, dst_node: str, strategy: Strategy,
+) -> bool:
+    if dst_node not in _BURST_AWARE_NODES:
+        return False
+    return edge.stream in set(strategy.burst_streams)
+
+
+def _out_edge_body_owns(
+    edge: SemEdge, src_node: str, strategy: Strategy,
+) -> bool:
+    # Shrink implies both producer and consumer are burst-aware, so the
+    # producer's body may do its own per-tile reserve/push. Non-shrink
+    # burst out-edges keep the shell's bulk reserve/push because their
+    # consumer's CB still holds K tiles.
+    if src_node not in _BURST_AWARE_NODES:
+        return False
+    return edge.stream in set(strategy.shrink_streams)
+
+
+def _is_shrink_stream(stream: str, strategy: Strategy) -> bool:
+    return stream in set(strategy.shrink_streams)
+
+
 def _header_lines(node: str, kind: str, extra: str = "") -> List[str]:
     tag = f"compute kind: {kind} for node {node}"
     if extra:
@@ -290,6 +368,23 @@ def _pick_matmul_operands(
     return None, None
 
 
+def _emit_top_wait(lines: List[str], stream: str, rate: int) -> None:
+    # Body-owned per-tile wait, emitted at the top of the body so CB
+    # offsets 0..rate-1 are visible when the nested matmul consumes
+    # them. Semantically equivalent to cb_wait_front(cb, rate) once rate
+    # pushes land, but gives the emit a per-k wait signature the
+    # downstream per-tile BRISC consumer can share.
+    lines.append(f"for (uint32_t k = 0; k < {rate}; k++) {{")
+    lines.append(f"    cb_wait_front(cb_{stream}, 1);")
+    lines.append("}")
+
+
+def _emit_bottom_pop(lines: List[str], stream: str, rate: int) -> None:
+    lines.append(f"for (uint32_t k = 0; k < {rate}; k++) {{")
+    lines.append(f"    cb_pop_front(cb_{stream}, 1);")
+    lines.append("}")
+
+
 def _body_matmul(
     node: str, in_edges: List[SemEdge], out_edges: List[SemEdge],
     strategy: Strategy,
@@ -307,6 +402,8 @@ def _body_matmul(
         return _header_lines(node, "matmul",
                              "skipped: operand shape not yet modelled")
     rate_contract = act.tile_rate_in
+    act_burst = act.stream in set(strategy.burst_streams)
+    act_shrink = act.stream in set(strategy.shrink_streams)
     out_summary = ", ".join(f"{o.stream}(n={o.tile_rate_out})"
                             for o in out_edges)
     lines = _header_lines(
@@ -319,10 +416,51 @@ def _body_matmul(
         f"cb_{out_edges[0].stream});",
         "}",
     ]
+    if act_shrink and len(out_edges) == 1:
+        # Loop-swap: outer k streams act one tile at a time, inner t
+        # accumulates every output DST against that tile. Needs
+        # rate_out ≤ DST capacity; the emit leaves bounds-checking to
+        # the LLK. Sits here for symmetry; _body_mlp_down carries the
+        # real shrink-act consumer today.
+        out = out_edges[0]
+        rate_out = out.tile_rate_out
+        out_shrink = out.stream in set(strategy.shrink_streams)
+        lines.append(f"pack_reconfig_data_format(cb_{out.stream});")
+        lines.append("tile_regs_acquire();")
+        lines.append(f"for (uint32_t k = 0; k < {rate_contract}; k++) {{")
+        lines.append(f"    cb_wait_front(cb_{act.stream}, 1);")
+        lines.append(f"    for (uint32_t t = 0; t < {rate_out}; t++) {{")
+        lines.append(
+            f"        matmul_tiles(cb_{act.stream}, cb_{wt.stream}, "
+            f"0, k * {rate_out} + t, t);")
+        lines.append("    }")
+        lines.append(f"    cb_pop_front(cb_{act.stream}, 1);")
+        lines.append("}")
+        lines.append("tile_regs_commit();")
+        lines.append("tile_regs_wait();")
+        lines.append(f"for (uint32_t t = 0; t < {rate_out}; t++) {{")
+        if out_shrink:
+            lines.append(f"    cb_reserve_back(cb_{out.stream}, 1);")
+            lines.append(f"    pack_tile(t, cb_{out.stream}, 0);")
+            lines.append(f"    cb_push_back(cb_{out.stream}, 1);")
+        else:
+            lines.append(f"    pack_tile(t, cb_{out.stream}, t);")
+        lines.append("}")
+        lines.append("tile_regs_release();")
+        return lines
+    if act_burst and not act_shrink:
+        _emit_top_wait(lines, act.stream, rate_contract)
     for out in out_edges:
         rate_out = out.tile_rate_out
+        out_shrink = out.stream in set(strategy.shrink_streams)
         lines.append(f"pack_reconfig_data_format(cb_{out.stream});")
         lines.append(f"for (uint32_t t = 0; t < {rate_out}; t++) {{")
+        if out_shrink:
+            # Per-t reserve, pack at CB read-ptr offset 0, push. The
+            # NCRISC drains the 4-slot CB a tile at a time, so pack_tile
+            # must write to the current write slot (offset 0) and the
+            # push must land after each tile so NCRISC can forward it.
+            lines.append(f"    cb_reserve_back(cb_{out.stream}, 1);")
         lines.append("    tile_regs_acquire();")
         lines.append(
             f"    for (uint32_t k = 0; k < {rate_contract}; k++) {{")
@@ -332,9 +470,16 @@ def _body_matmul(
         lines.append("    }")
         lines.append("    tile_regs_commit();")
         lines.append("    tile_regs_wait();")
-        lines.append(f"    pack_tile(0, cb_{out.stream}, t);")
+        if out_shrink:
+            lines.append(f"    pack_tile(0, cb_{out.stream}, 0);")
+        else:
+            lines.append(f"    pack_tile(0, cb_{out.stream}, t);")
         lines.append("    tile_regs_release();")
+        if out_shrink:
+            lines.append(f"    cb_push_back(cb_{out.stream}, 1);")
         lines.append("}")
+    if act_burst and not act_shrink:
+        _emit_bottom_pop(lines, act.stream, rate_contract)
     return lines
 
 
@@ -401,6 +546,8 @@ def _body_matmul_silu(
     out = out_edges[0]
     rate_contract = act.tile_rate_in
     rate_out = out.tile_rate_out
+    act_burst = act.stream in set(strategy.burst_streams)
+    out_shrink = out.stream in set(strategy.shrink_streams)
     lines = _header_lines(
         node, "matmul_silu",
         f"{out.stream} = silu({act.stream} @ {wt.stream}), "
@@ -411,20 +558,32 @@ def _body_matmul_silu(
         f"    mm_init(cb_{act.stream}, cb_{wt.stream}, cb_{out.stream});",
         f"    pack_reconfig_data_format(cb_{out.stream});",
         "}",
-        f"for (uint32_t t = 0; t < {rate_out}; t++) {{",
-        "    tile_regs_acquire();",
-        f"    for (uint32_t k = 0; k < {rate_contract}; k++) {{",
-        f"        matmul_tiles(cb_{act.stream}, cb_{wt.stream}, "
-        f"k, k * {rate_out} + t, 0);",
-        "    }",
-        "    silu_tile_init();",
-        "    silu_tile(0);",
-        "    tile_regs_commit();",
-        "    tile_regs_wait();",
-        f"    pack_tile(0, cb_{out.stream}, t);",
-        "    tile_regs_release();",
-        "}",
     ]
+    if act_burst:
+        _emit_top_wait(lines, act.stream, rate_contract)
+    lines.append(f"for (uint32_t t = 0; t < {rate_out}; t++) {{")
+    if out_shrink:
+        lines.append(f"    cb_reserve_back(cb_{out.stream}, 1);")
+    lines.append("    tile_regs_acquire();")
+    lines.append(f"    for (uint32_t k = 0; k < {rate_contract}; k++) {{")
+    lines.append(
+        f"        matmul_tiles(cb_{act.stream}, cb_{wt.stream}, "
+        f"k, k * {rate_out} + t, 0);")
+    lines.append("    }")
+    lines.append("    silu_tile_init();")
+    lines.append("    silu_tile(0);")
+    lines.append("    tile_regs_commit();")
+    lines.append("    tile_regs_wait();")
+    if out_shrink:
+        lines.append(f"    pack_tile(0, cb_{out.stream}, 0);")
+    else:
+        lines.append(f"    pack_tile(0, cb_{out.stream}, t);")
+    lines.append("    tile_regs_release();")
+    if out_shrink:
+        lines.append(f"    cb_push_back(cb_{out.stream}, 1);")
+    lines.append("}")
+    if act_burst:
+        _emit_bottom_pop(lines, act.stream, rate_contract)
     return lines
 
 
@@ -633,6 +792,11 @@ def _body_mlp_down(
     out = out_edges[0]
     rate_contract = gate.tile_rate_in
     rate_out = out.tile_rate_out
+    burst = set(strategy.burst_streams)
+    shrink = set(strategy.shrink_streams)
+    gate_shrink = gate.stream in shrink
+    up_shrink = up.stream in shrink
+    out_shrink = out.stream in shrink
     lines = _header_lines(
         node, "mlp_down",
         f"{out.stream} = ({gate.stream} * {up.stream}) @ {wt.stream}, "
@@ -644,6 +808,47 @@ def _body_mlp_down(
         f"    mm_init(cb_{gate.stream}, cb_{wt.stream}, cb_{out.stream});",
         f"    pack_reconfig_data_format(cb_{out.stream});",
         "}",
+    ]
+    if gate_shrink and up_shrink:
+        # Both activation sides are shrunk to 4-slot CBs, so the body
+        # cannot re-read them. Loop-swap with one acquire holding
+        # rate_out DSTs lets every output tile see each act pair once
+        # before it is popped. The placeholder gate*up stays as a stub
+        # in DST (not forwarded into the matmul yet, Phase 6b helper CBs
+        # own that fuse); the matmul uses cb_gate directly, matching
+        # today's scaffold semantics with per-tile act wait/pop added.
+        lines.append("tile_regs_acquire();")
+        lines.append(
+            f"for (uint32_t k = 0; k < {rate_contract}; k++) {{")
+        lines.append(f"    cb_wait_front(cb_{gate.stream}, 1);")
+        lines.append(f"    cb_wait_front(cb_{up.stream}, 1);")
+        lines.append(f"    for (uint32_t t = 0; t < {rate_out}; t++) {{")
+        lines.append(
+            f"        matmul_tiles(cb_{gate.stream}, cb_{wt.stream}, "
+            f"0, k * {rate_out} + t, t);")
+        lines.append("    }")
+        lines.append(f"    cb_pop_front(cb_{gate.stream}, 1);")
+        lines.append(f"    cb_pop_front(cb_{up.stream}, 1);")
+        lines.append("}")
+        lines.append("tile_regs_commit();")
+        lines.append("tile_regs_wait();")
+        lines.append(f"for (uint32_t t = 0; t < {rate_out}; t++) {{")
+        if out_shrink:
+            lines.append(f"    cb_reserve_back(cb_{out.stream}, 1);")
+            lines.append(f"    pack_tile(t, cb_{out.stream}, 0);")
+            lines.append(f"    cb_push_back(cb_{out.stream}, 1);")
+        else:
+            lines.append(f"    pack_tile(t, cb_{out.stream}, t);")
+        lines.append("}")
+        lines.append("tile_regs_release();")
+        return lines
+    gate_burst = gate.stream in burst
+    up_burst = up.stream in burst
+    if gate_burst:
+        _emit_top_wait(lines, gate.stream, rate_contract)
+    if up_burst:
+        _emit_top_wait(lines, up.stream, rate_contract)
+    lines += [
         "// Elementwise act = gate * up stays in DST; agent fuses it into",
         "// the matmul operand A path once helper CBs land in Phase 6b.",
         f"for (uint32_t k = 0; k < {rate_contract}; k++) {{",
@@ -653,18 +858,30 @@ def _body_mlp_down(
         "    tile_regs_wait();",
         "    tile_regs_release();",
         "}",
-        f"for (uint32_t t = 0; t < {rate_out}; t++) {{",
-        "    tile_regs_acquire();",
-        f"    for (uint32_t k = 0; k < {rate_contract}; k++) {{",
-        f"        matmul_tiles(cb_{gate.stream}, cb_{wt.stream}, "
-        f"k, k * {rate_out} + t, 0);",
-        "    }",
-        "    tile_regs_commit();",
-        "    tile_regs_wait();",
-        f"    pack_tile(0, cb_{out.stream}, t);",
-        "    tile_regs_release();",
-        "}",
     ]
+    lines.append(f"for (uint32_t t = 0; t < {rate_out}; t++) {{")
+    if out_shrink:
+        lines.append(f"    cb_reserve_back(cb_{out.stream}, 1);")
+    lines.append("    tile_regs_acquire();")
+    lines.append(f"    for (uint32_t k = 0; k < {rate_contract}; k++) {{")
+    lines.append(
+        f"        matmul_tiles(cb_{gate.stream}, cb_{wt.stream}, "
+        f"k, k * {rate_out} + t, 0);")
+    lines.append("    }")
+    lines.append("    tile_regs_commit();")
+    lines.append("    tile_regs_wait();")
+    if out_shrink:
+        lines.append(f"    pack_tile(0, cb_{out.stream}, 0);")
+    else:
+        lines.append(f"    pack_tile(0, cb_{out.stream}, t);")
+    lines.append("    tile_regs_release();")
+    if out_shrink:
+        lines.append(f"    cb_push_back(cb_{out.stream}, 1);")
+    lines.append("}")
+    if gate_burst:
+        _emit_bottom_pop(lines, gate.stream, rate_contract)
+    if up_burst:
+        _emit_bottom_pop(lines, up.stream, rate_contract)
     return lines
 
 
@@ -883,9 +1100,19 @@ def _render_compute(
     lines.append("            tile_regs_release();")
     lines.append("        }")
     for e in in_edges:
+        if _in_edge_body_owns(e, node, strategy):
+            lines.append(
+                f"        // burst-split: body owns cb_wait_front "
+                f"for cb_{e.stream}")
+            continue
         lines.append(
             f"        cb_wait_front(cb_{e.stream}, {e.tile_rate_in});")
     for e in out_edges:
+        if _out_edge_body_owns(e, node, strategy):
+            lines.append(
+                f"        // burst-split: body owns cb_reserve_back "
+                f"for cb_{e.stream}")
+            continue
         lines.append(
             f"        cb_reserve_back(cb_{e.stream}, {e.tile_rate_out});")
     lines.append("")
@@ -900,9 +1127,19 @@ def _render_compute(
     lines.append("        // ===== end =====")
     lines.append("")
     for e in in_edges:
+        if _in_edge_body_owns(e, node, strategy):
+            lines.append(
+                f"        // burst-split: body owns cb_pop_front "
+                f"for cb_{e.stream}")
+            continue
         lines.append(
             f"        cb_pop_front(cb_{e.stream}, {e.tile_rate_in});")
     for e in out_edges:
+        if _out_edge_body_owns(e, node, strategy):
+            lines.append(
+                f"        // burst-split: body owns cb_push_back "
+                f"for cb_{e.stream}")
+            continue
         lines.append(
             f"        cb_push_back(cb_{e.stream}, {e.tile_rate_out});")
     lines.append("    }")
@@ -912,9 +1149,13 @@ def _render_compute(
 
 # NCRISC on a compute node: COMPUTE pushed rate_out tiles per iter into
 # local out-CB; NCRISC forwards each tile to the consumer core and bumps
-# the consumer sem per tile.
+# the consumer sem per tile. Shrink streams flip the surrounding
+# cb_wait_front/cb_pop_front pair into the per-tile position so one
+# iter's K-tile burst drains through a 4-slot CB rather than blocking
+# cb_wait_front(cb, K).
 def _render_compute_ncrisc(
-    node: str, role: str, out_edges: List[SemEdge]
+    node: str, role: str, out_edges: List[SemEdge],
+    strategy: Strategy,
 ) -> str:
     lines = [_header(node, role, "NCRISC"), _INCL_DATAFLOW, "",
              "void kernel_main() {",
@@ -954,6 +1195,48 @@ def _render_compute_ncrisc(
         tile = f"get_local_cb_interface(cb_{e.stream}).fifo_page_size"
         n = e.tile_rate_out
         depth = e.ring_depth
+        if _is_shrink_stream(e.stream, strategy):
+            # Shrink: COMPUTE packs one tile per step and pushes it;
+            # NCRISC waits that one tile, forwards it, bumps the
+            # consumer sem, then pops to free the slot for the next
+            # step. Read offset is 0 because cb_pop_front(cb, 1) rolls
+            # the read pointer forward every step.
+            lines.append(
+                f"        for (uint32_t t = 0; t < {n}; t++) {{")
+            lines.append(f"            cb_wait_front(cb_{e.stream}, 1);")
+            lines.append(f"            uint32_t tile_idx = i * {n} + t;")
+            lines.append(f"            if (tile_idx >= {depth}) {{")
+            lines.append(
+                f"                noc_semaphore_wait_min("
+                f"sem_{e.stream}_back, tile_idx + 1 - {depth});")
+            lines.append("            }")
+            lines.append(
+                f"            uint32_t slot = tile_idx % {depth};")
+            lines.append(
+                f"            uint64_t {e.stream}_dest = get_noc_addr(")
+            lines.append(
+                f"                {e.stream}_dest_x, "
+                f"{e.stream}_dest_y,")
+            lines.append(
+                f"                {e.stream}_dest_cb_addr + slot * "
+                f"{tile});")
+            lines.append("            noc_async_write(")
+            lines.append(
+                f"                get_read_ptr(cb_{e.stream}),")
+            lines.append(f"                {e.stream}_dest, {tile});")
+            lines.append("            noc_async_write_barrier();")
+            lines.append(
+                f"            uint64_t {e.stream}_sem = get_noc_addr(")
+            lines.append(
+                f"                {e.stream}_dest_x, "
+                f"{e.stream}_dest_y, "
+                f"{e.stream}_dest_sem_addr);")
+            lines.append(
+                f"            noc_inline_dw_write({e.stream}_sem, "
+                f"tile_idx + 1);")
+            lines.append(f"            cb_pop_front(cb_{e.stream}, 1);")
+            lines.append("        }")
+            continue
         lines.append(f"        cb_wait_front(cb_{e.stream}, {n});")
         lines.append(f"        for (uint32_t t = 0; t < {n}; t++) {{")
         lines.append(f"            uint32_t tile_idx = i * {n} + t;")
@@ -1064,11 +1347,12 @@ def _render_tail_ncrisc(node: str, in_edges: List[SemEdge]) -> str:
 
 # A leader is a single-BRISC coordinator; nothing else touches the NOC.
 def _render_leader_brisc(
-    node: str, in_edges: List[SemEdge], out_edges: List[SemEdge]
+    node: str, in_edges: List[SemEdge], out_edges: List[SemEdge],
+    strategy: Strategy,
 ) -> str:
     # For now, a leader looks like a worker's BRISC body — gate the
     # downstream stages by relaying in-edges. Agent refines.
-    return _render_compute_brisc(node, "leader", in_edges)
+    return _render_compute_brisc(node, "leader", in_edges, strategy)
 
 
 def _render_node(
@@ -1085,13 +1369,13 @@ def _render_node(
         elif role == "tail" and s == "NCRISC":
             src = _render_tail_ncrisc(node, in_edges)
         elif role == "leader" and s == "BRISC":
-            src = _render_leader_brisc(node, in_edges, out_edges)
+            src = _render_leader_brisc(node, in_edges, out_edges, strategy)
         elif s == "BRISC":
-            src = _render_compute_brisc(node, role, in_edges)
+            src = _render_compute_brisc(node, role, in_edges, strategy)
         elif s == "COMPUTE":
             src = _render_compute(node, role, in_edges, out_edges, strategy)
         elif s == "NCRISC":
-            src = _render_compute_ncrisc(node, role, out_edges)
+            src = _render_compute_ncrisc(node, role, out_edges, strategy)
         else:
             raise ValueError(f"cpp_template: unhandled slot {s!r}")
         path = f"{node}_{s.lower()}.cpp"
