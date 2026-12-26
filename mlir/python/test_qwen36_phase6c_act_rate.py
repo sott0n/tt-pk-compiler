@@ -40,9 +40,13 @@ from tt_pk.qwen36_topology import (TILE, gdn_resident_states, gdn_topology,
 from tt_pk.strategy import compute_strategy
 
 
+# Match a `for (uint32_t k = 0; k < N; k++)` header followed anywhere in
+# its body by the next matmul_tiles call. Phase 6d splits burst-split
+# activations into a top per-k wait and a nested matmul, so the matmul
+# no longer sits on the line right after the k-loop open brace.
 _K_LOOP_RE = re.compile(
-    r"for \(uint32_t k = 0; k < (\d+); k\+\+\) \{\s*\n"
-    r"\s*matmul_tiles\(cb_(\w+), cb_(\w+),")
+    r"for \(uint32_t k = 0; k < (\d+); k\+\+\) \{[\s\S]*?"
+    r"matmul_tiles\(cb_(\w+), cb_(\w+),")
 
 
 def _read_compute(path: str) -> str:

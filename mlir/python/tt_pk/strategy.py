@@ -102,6 +102,17 @@ class Strategy:
     # init so an unpack against a bfp4 ring lowers to LoFi4 and never
     # a higher fidelity than the operand pair supports.
     node_fidelities: Tuple[Tuple[str, str], ...] = ()
+    # Activation streams whose per-iter burst is wider than any
+    # reasonable L1 CB (hidden/TILE for projections, intermediate/TILE
+    # for mlp_down). The emit threads per-tile cb_wait_front / cb_pop
+    # through the matmul k-loop so one iter's K-tile burst flows
+    # through a small CB instead of forcing CB = 2*K at L1.
+    burst_streams: Tuple[str, ...] = ()
+    # Subset of burst_streams whose CB also shrinks to the per-tile
+    # minimum (4 tiles). Shrinking requires BOTH producer and consumer
+    # bodies to run per-tile, so this stays empty unless both ends are
+    # in the matmul-family set the emit knows how to split.
+    shrink_streams: Tuple[str, ...] = ()
 
 
 class StrategyError(ValueError):
@@ -153,10 +164,86 @@ def _assign_roles(
     return tuple(out)
 
 
+# Matmul-family nodes whose compute bodies know how to run per-tile
+# wait/pop on an activation in-edge or per-tile reserve/push on a
+# matmul out-edge. Any stream with one of these as consumer (or, for
+# shrink, both producer and consumer) is treated as a burst stream.
+_MATMUL_BURST_NODES = frozenset({
+    "qkvzba_proj", "qkv_proj", "o_proj",
+    "mlp_gate", "mlp_up", "mlp_down",
+})
+
+# Small CB target for a shrink stream: enough for a 2-deep front/back
+# overlap plus one in-flight slot. The ring_depth protocol already
+# serialises per-tile writes, so 4 clears the per-iter window without
+# pinning K tiles in L1.
+_SHRINK_CB_TILES = 4
+
+
+def _consumers_by_stream(
+    topology: Topology,
+) -> Dict[str, List[Tuple[str, int]]]:
+    out: Dict[str, List[Tuple[str, int]]] = {}
+    for node in topology.nodes:
+        for stream in node.consumes:
+            out.setdefault(stream, []).append(
+                (node.name, _tile_rate(node, stream)))
+    return out
+
+
+def _producers_by_stream(
+    topology: Topology,
+) -> Dict[str, Tuple[str, int]]:
+    out: Dict[str, Tuple[str, int]] = {}
+    for node in topology.nodes:
+        for stream in node.produces:
+            out.setdefault(stream, (node.name, _tile_rate(node, stream)))
+    return out
+
+
+def _burst_classify(
+    topology: Topology,
+    weight_rings: Tuple[WeightRingSpec, ...],
+) -> Tuple[frozenset, frozenset]:
+    # Burst streams carry rate > 1 into (or out of) a matmul-family node
+    # and are not weight rings (weights still land in their own ring
+    # storage and have small per-iter rate).
+    weight_names = {w.name for w in weight_rings}
+    consumers = _consumers_by_stream(topology)
+    producers = _producers_by_stream(topology)
+    burst: set = set()
+    shrink: set = set()
+    for stream, cs in consumers.items():
+        if stream in weight_names:
+            continue
+        matmul_consumer = any(
+            name in _MATMUL_BURST_NODES and rate > 1 for name, rate in cs)
+        if matmul_consumer:
+            burst.add(stream)
+    for stream, (pname, prate) in producers.items():
+        if stream in weight_names:
+            continue
+        if pname in _MATMUL_BURST_NODES and prate > 1:
+            burst.add(stream)
+    # A stream is shrinkable only when every node that touches it (one
+    # producer and every consumer) speaks the per-tile protocol; else
+    # the shell still emits bulk wait/pop on the untouched side and a
+    # 4-tile CB would deadlock on cb_reserve_back(cb, rate).
+    for stream in burst:
+        pname = producers.get(stream, ("", 0))[0]
+        if pname not in _MATMUL_BURST_NODES:
+            continue
+        if all(name in _MATMUL_BURST_NODES
+               for name, _ in consumers.get(stream, [])):
+            shrink.add(stream)
+    return frozenset(burst), frozenset(shrink)
+
+
 def _derive_cbs(
     topology: Topology, roles: Tuple[RoleAssignment, ...],
     params: StrategyParams,
     weight_rings: Tuple[WeightRingSpec, ...] = (),
+    shrink_streams: frozenset = frozenset(),
 ) -> Tuple[CBLayout, ...]:
     overrides = {k: v for k, v in params.cb_sizes}
     # A weight ring's name doubles as the stream name its reader produces;
@@ -185,7 +272,10 @@ def _derive_cbs(
                     max_rate[stream], _tile_rate(node, stream))
     out: List[CBLayout] = []
     for idx, (name, cores) in enumerate(streams.items()):
-        default = max(2, 2 * max_rate[name])
+        if name in shrink_streams:
+            default = _SHRINK_CB_TILES
+        else:
+            default = max(2, 2 * max_rate[name])
         tile_count = overrides.get(name, default)
         dtype = weight_dtype.get(name, "bf16")
         out.append(CBLayout(
@@ -395,8 +485,10 @@ def compute_strategy(
     problem: AnalysisProblem, topology: Topology, params: StrategyParams,
 ) -> Strategy:
     roles = _assign_roles(topology, problem.hardware, params, problem.mesh)
+    burst, shrink = _burst_classify(topology, problem.weight_rings)
     cbs = _derive_cbs(topology, roles, params,
-                      weight_rings=problem.weight_rings)
+                      weight_rings=problem.weight_rings,
+                      shrink_streams=shrink)
     sem_graph = _attach_back_channels(_derive_sem_graph(topology), cbs)
     rings = _place_weight_rings(problem, roles)
     states = _place_state_buffers(problem, roles)
@@ -408,4 +500,6 @@ def compute_strategy(
                     mesh=problem.mesh, params=params,
                     iter_count=topology.iter_count,
                     iter_count_by_node=iter_by_node,
-                    node_fidelities=_node_fidelities(topology, rings))
+                    node_fidelities=_node_fidelities(topology, rings),
+                    burst_streams=tuple(sorted(burst)),
+                    shrink_streams=tuple(sorted(shrink)))
