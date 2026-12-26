@@ -225,6 +225,7 @@ def qwen36_decode_topology(
     mlp_iter: int = 0,
     wire_rates: bool = False,
     chunk_kv: bool = False,
+    wire_act_rates: bool = False,
 ) -> Topology:
     if gdn_iter < 1 or attn_iter < 1:
         raise ValueError(
@@ -232,7 +233,8 @@ def qwen36_decode_topology(
             f"gdn_iter={gdn_iter}, attn_iter={attn_iter}")
     gdn = gdn_topology(config=config,
                        include_weight_readers=include_weight_readers,
-                       wire_rates=wire_rates)
+                       wire_rates=wire_rates,
+                       wire_act_rates=wire_act_rates)
     attn = _rename_streams(
         attention_topology(config=config,
                            include_weight_readers=include_weight_readers,
@@ -246,7 +248,7 @@ def qwen36_decode_topology(
         # layers = 64 MLP iterations. mlp_iter=0 means "pick that total".
         effective_mlp_iter = (mlp_iter if mlp_iter > 0
                               else gdn_iter + attn_iter)
-        mlp = mlp_topology(config=config)
+        mlp = mlp_topology(config=config, wire_act_rates=wire_act_rates)
         mlp_nodes = tuple(replace(n, iter_count=effective_mlp_iter)
                           for n in mlp.nodes)
         out_nodes = out_nodes + mlp_nodes
@@ -280,13 +282,15 @@ def qwen36_prefill_topology(
     include_mlp: bool = False,
     wire_rates: bool = False,
     chunk_kv: bool = False,
+    wire_act_rates: bool = False,
 ) -> Topology:
     if seq_len < 1:
         raise ValueError(
             f"qwen36_prefill_topology: seq_len must be >= 1, got {seq_len}")
     gdn = gdn_topology(config=config,
                        include_weight_readers=include_weight_readers,
-                       wire_rates=wire_rates)
+                       wire_rates=wire_rates,
+                       wire_act_rates=wire_act_rates)
     attn = _rename_streams(
         attention_topology(config=config,
                            include_weight_readers=include_weight_readers,
@@ -296,7 +300,7 @@ def qwen36_prefill_topology(
     attn_nodes = tuple(replace(n, iter_count=seq_len) for n in attn.nodes)
     out_nodes = gdn_nodes + attn_nodes
     if include_mlp:
-        mlp = mlp_topology(config=config)
+        mlp = mlp_topology(config=config, wire_act_rates=wire_act_rates)
         mlp_nodes = tuple(replace(n, iter_count=seq_len) for n in mlp.nodes)
         out_nodes = out_nodes + mlp_nodes
     return Topology(
@@ -390,18 +394,21 @@ def qwen36_handoff(
     include_mlp: bool = False,
     wire_rates: bool = False,
     chunk_kv: bool = False,
+    wire_act_rates: bool = False,
 ) -> HandoffPair:
     prefill = qwen36_prefill_topology(
         seq_len=seq_len, name=f"{name_prefix}.prefill_mixed",
         config=config, include_weight_readers=include_weight_readers,
         include_mlp=include_mlp,
-        wire_rates=wire_rates, chunk_kv=chunk_kv)
+        wire_rates=wire_rates, chunk_kv=chunk_kv,
+        wire_act_rates=wire_act_rates)
     decode = qwen36_decode_topology(
         gdn_iter=gdn_iter, attn_iter=attn_iter,
         name=f"{name_prefix}.decode_mixed",
         config=config, include_weight_readers=include_weight_readers,
         include_mlp=include_mlp,
-        wire_rates=wire_rates, chunk_kv=chunk_kv)
+        wire_rates=wire_rates, chunk_kv=chunk_kv,
+        wire_act_rates=wire_act_rates)
     return HandoffPair(
         prefill=prefill, decode=decode, shared_states=handoff_states(config))
 
@@ -459,6 +466,7 @@ def gdn_topology(
     config: Qwen36Config = QWEN36_TOY,
     include_weight_readers: bool = False,
     wire_rates: bool = False,
+    wire_act_rates: bool = False,
 ) -> Topology:
     # wire_rates=False leaves every stream at the default rate 1, keeping
     # the kernel scaffold emitted here binary-identical to the Phase 1/2
@@ -467,11 +475,31 @@ def gdn_topology(
     # resident delta_rule inner granularity): dk Q tiles, dk K tiles, dv
     # V tiles, dv Z tiles, 1 beta tile, 1 a tile, 1 gdn_out tile. Rate
     # parity on every edge comes from the matched producer/consumer pair.
+    # wire_act_rates=True additionally widens the activation-side edges
+    # (x_norm into qkvzba_proj, o_norm into o_proj) to the real
+    # projection widths; qkvzba_proj and o_proj then emit matmul k-loops
+    # of length hidden/TILE and NV*DV/TILE respectively. Activation CBs
+    # scale with these rates, so the caller must override cb_sizes or
+    # pick a narrower activation dtype to keep L1 in budget.
     dk = max(1, config.gdn_head_dim_k // TILE)
     dv = max(1, config.gdn_head_dim_v // TILE)
+    # Activation-side widths layer on top of the head-internal rates.
+    # x_norm carries the full hidden column into qkvzba_proj; o_norm
+    # carries the delta-rule output stack (NV * DV elements) into
+    # o_proj. Both drive matmul k-loops whose contraction length equals
+    # the input width in tiles. Gated by wire_act_rates so existing
+    # wire_rates=True callers keep their L1-budget-fit small-rate
+    # scaffold; the agent pays for the wider CBs by overriding
+    # cb_sizes or stepping down activation dtype.
+    x_norm_rate = max(1, config.hidden // TILE) if wire_act_rates else 1
+    o_norm_rate = (max(1,
+                       config.gdn_num_v_heads * config.gdn_head_dim_v // TILE)
+                   if wire_act_rates else dv if wire_rates else 1)
     if wire_rates:
         qkvzba_rates = (("q", dk), ("k", dk), ("v", dv), ("z", dv),
                         ("beta_pre", 1), ("a_pre", 1))
+        if wire_act_rates:
+            qkvzba_rates = (("x_norm", x_norm_rate),) + qkvzba_rates
         q_conv_rates = (("q", dk), ("q_c", dk))
         k_conv_rates = (("k", dk), ("k_c", dk))
         v_conv_rates = (("v", dv), ("v_c", dv))
@@ -479,8 +507,19 @@ def gdn_topology(
         l2norm_k_rates = (("k_c", dk), ("k_n", dk))
         delta_rule_rates = (("q_n", dk), ("k_n", dk), ("v_c", dv),
                             ("beta_pre", 1), ("a_pre", 1), ("o", dv))
-        rms_norm_gated_rates = (("o", dv), ("z", dv), ("o_norm", dv))
-        o_proj_rates = (("o_norm", dv),)
+        rms_norm_gated_rates = (("o", dv), ("z", dv),
+                                ("o_norm", o_norm_rate))
+        o_proj_rates = (("o_norm", o_norm_rate),)
+    elif wire_act_rates:
+        qkvzba_rates = (("x_norm", x_norm_rate),)
+        q_conv_rates = ()
+        k_conv_rates = ()
+        v_conv_rates = ()
+        l2norm_q_rates = ()
+        l2norm_k_rates = ()
+        delta_rule_rates = ()
+        rms_norm_gated_rates = (("o_norm", o_norm_rate),)
+        o_proj_rates = (("o_norm", o_norm_rate),)
     else:
         qkvzba_rates = ()
         q_conv_rates = ()
@@ -491,8 +530,11 @@ def gdn_topology(
         delta_rule_rates = ()
         rms_norm_gated_rates = ()
         o_proj_rates = ()
+    x_norm_reader_rates = (
+        (("x_norm", x_norm_rate),) if wire_act_rates else ())
     nodes: List[TopologyNode] = [
-        TopologyNode("x_norm_reader", "streamer", (), ("x_norm",)),
+        TopologyNode("x_norm_reader", "streamer", (), ("x_norm",),
+                     tile_rates=x_norm_reader_rates),
         TopologyNode(
             "qkvzba_proj", "worker", ("x_norm",),
             ("q", "k", "v", "z", "beta_pre", "a_pre"),
@@ -536,24 +578,55 @@ def gdn_topology(
 # an input / output streamer pair. mlp_h_hub fans h out to the gate and
 # up workers — a streamer may push only one consumer, so a hub owns the
 # cross-worker broadcast of the activation.
-def mlp_topology(config: Qwen36Config = QWEN36_TOY) -> Topology:
-    # The intermediate / hidden widths from config scale the DRAM sizes
-    # on the WeightRingSpec side (W_gate/W_up: hidden x intermediate;
-    # W_down: intermediate x hidden). Per-iter stream tile_rates stay
-    # at 1 — one layer per outer iter at decode — so the graph is
-    # topology-structural and independent of config shape.
-    _ = config
+def mlp_topology(
+    config: Qwen36Config = QWEN36_TOY,
+    wire_act_rates: bool = False,
+) -> Topology:
+    # wire_act_rates=False keeps every stream at rate 1, preserving the
+    # Phase 1-5 scaffold shape. wire_act_rates=True drives matmul
+    # k-loops to the real projection widths: mlp_h / mlp_h_gate /
+    # mlp_h_up carry hidden/TILE tiles per iter (gate and up contract
+    # over hidden), and mlp_gate_out / mlp_up_out carry
+    # intermediate/TILE tiles per iter (mlp_down contracts over
+    # intermediate). Weight streams stay at 1 tile per iter so the ring
+    # streamers match. Activation CBs scale with these rates, so the
+    # caller must override cb_sizes or pick a narrower activation dtype
+    # to keep L1 in budget.
+    h_rate = max(1, config.hidden // TILE)
+    i_rate = max(1, config.intermediate // TILE)
+    if wire_act_rates:
+        mlp_h_reader_rates = (("mlp_h", h_rate),)
+        mlp_h_hub_rates = (("mlp_h", h_rate),
+                           ("mlp_h_gate", h_rate),
+                           ("mlp_h_up", h_rate))
+        mlp_gate_rates = (("mlp_h_gate", h_rate),
+                          ("mlp_gate_out", i_rate))
+        mlp_up_rates = (("mlp_h_up", h_rate),
+                        ("mlp_up_out", i_rate))
+        mlp_down_rates = (("mlp_gate_out", i_rate),
+                          ("mlp_up_out", i_rate))
+    else:
+        mlp_h_reader_rates = ()
+        mlp_h_hub_rates = ()
+        mlp_gate_rates = ()
+        mlp_up_rates = ()
+        mlp_down_rates = ()
     nodes: List[TopologyNode] = [
-        TopologyNode("mlp_h_reader", "streamer", (), ("mlp_h",)),
+        TopologyNode("mlp_h_reader", "streamer", (), ("mlp_h",),
+                     tile_rates=mlp_h_reader_rates),
         TopologyNode("mlp_h_hub", "hub", ("mlp_h",),
-                     ("mlp_h_gate", "mlp_h_up")),
+                     ("mlp_h_gate", "mlp_h_up"),
+                     tile_rates=mlp_h_hub_rates),
         TopologyNode("mlp_gate", "worker",
-                     ("mlp_h_gate", "w_mlp_gate"), ("mlp_gate_out",)),
+                     ("mlp_h_gate", "w_mlp_gate"), ("mlp_gate_out",),
+                     tile_rates=mlp_gate_rates),
         TopologyNode("mlp_up", "worker",
-                     ("mlp_h_up", "w_mlp_up"), ("mlp_up_out",)),
+                     ("mlp_h_up", "w_mlp_up"), ("mlp_up_out",),
+                     tile_rates=mlp_up_rates),
         TopologyNode("mlp_down", "worker",
                      ("mlp_gate_out", "mlp_up_out", "w_mlp_down"),
-                     ("mlp_out",)),
+                     ("mlp_out",),
+                     tile_rates=mlp_down_rates),
         TopologyNode("mlp_writer", "tail", ("mlp_out",), ()),
         TopologyNode("w_mlp_gate_reader", "streamer", (),
                      ("w_mlp_gate",)),
